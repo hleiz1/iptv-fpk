@@ -21,7 +21,7 @@ on:
         default: false
   # payload / 脚本改动后也重建当前最新版
   push:
-    branches: [main]
+    branches: [main, master]
     paths:
       - 'payload/**'
       - 'scripts/**'
