@@ -13,3 +13,6 @@ runtime/
 Thumbs.db
 __pycache__/
 *.pyc
+
+# manifest 是构建产物（build_fpk.py 每次生成）
+payload/fpkroot/manifest
