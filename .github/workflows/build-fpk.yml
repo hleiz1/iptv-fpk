@@ -229,7 +229,17 @@ jobs:
           ls -lh "$FPK"
           python3 scripts/verify_fpk.py "$FPK" --expect-sign "${{ steps.sign.outputs.signing }}"
 
-      # ---------- 11. 发布 Release ----------
+      # ---------- 11. 上传 Artifact（兜底：即使 Release 发布异常也能从这里下载） ----------
+      - name: Upload artifact
+        if: steps.ver.outputs.skip == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpk-${{ steps.ver.outputs.version }}
+          path: dist/*.fpk
+          retention-days: 14
+          if-no-files-found: error
+
+      # ---------- 12. 发布 Release ----------
       - name: Publish release
         if: steps.ver.outputs.skip == 'false'
         env:
