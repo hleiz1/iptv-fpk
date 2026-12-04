@@ -73,17 +73,20 @@ jobs:
             VER="$INPUT_VER"
             echo "使用手动指定版本: $VER"
           else
-            # 取上游最新 tag（按版本号排序，避免拿到非 semver 的 tag）
-            VER=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/tags?per_page=100" \
-              | python3 -c "
-          import json,sys,re
-          tags=[t['name'] for t in json.load(sys.stdin)]
+            # 取上游最新 tag（按版本号语义排序，避免拿到非 semver 的 tag）
+            # 用 heredoc 写成独立文件而不是 python3 -c "..."：后者一旦 YAML 块缩进
+            # 被改动，Python 顶层就可能带缩进而报 IndentationError，排查成本很高。
+            cat > /tmp/pick_ver.py <<'PY'
+          import json, re, sys
+          tags = [t.get('name', '') for t in json.load(sys.stdin)]
           def key(v):
-              v=v.lstrip('v')
-              return [int(x) if x.isdigit() else 0 for x in re.split(r'[.\-]', v)]
-          sem=[t for t in tags if re.fullmatch(r'v?\d+(\.\d+)+', t)]
+              parts = re.split(r'[.\-]', v.lstrip('v'))
+              return [int(x) if x.isdigit() else 0 for x in parts]
+          sem = [t for t in tags if re.fullmatch(r'v?\d+(\.\d+)+', t)]
           print(max(sem, key=key) if sem else '')
-          ")
+          PY
+            VER=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/tags?per_page=100" \
+              | python3 /tmp/pick_ver.py)
             if [ -z "$VER" ]; then
               echo "::error::无法获取上游版本"
               exit 1
