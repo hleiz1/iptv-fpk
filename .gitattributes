@@ -1,0 +1,20 @@
+# 强制 LF：飞牛（Linux）上的 shell 脚本带 CRLF 会直接 `bad interpreter` 起不来。
+# 本仓库可能在 Windows 上提交（core.autocrlf=true 会偷偷转 CRLF），这里必须显式钉死。
+
+# fnOS 生命周期脚本 + 守护脚本：绝对不能有 CRLF
+payload/fpkroot/cmd/* text eol=lf
+*.sh                   text eol=lf
+
+# 其它文本统一 LF，避免跨平台 diff 噪音
+*.py    text eol=lf
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+
+# 图片按二进制处理（不要做行尾转换/文本 diff）
+*.png  binary
+*.PNG  binary
+*.ico  binary
