@@ -73,47 +73,14 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          if [ -n "${INPUT_VER:-}" ]; then
-            VER="$INPUT_VER"
-            echo "使用手动指定版本: $VER"
-          else
-            # 取上游最新 tag（按版本号语义排序，避免拿到非 semver 的 tag）
-            # 用 heredoc 写成独立文件而不是 python3 -c "..."：后者一旦 YAML 块缩进
-            # 被改动，Python 顶层就可能带缩进而报 IndentationError，排查成本很高。
-            cat > /tmp/pick_ver.py <<'PY'
-          import json, re, sys
-          tags = [t.get('name', '') for t in json.load(sys.stdin)]
-          def key(v):
-              parts = re.split(r'[.\-]', v.lstrip('v'))
-              return [int(x) if x.isdigit() else 0 for x in parts]
-          sem = [t for t in tags if re.fullmatch(r'v?\d+(\.\d+)+', t)]
-          print(max(sem, key=key) if sem else '')
-          PY
-            VER=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/tags?per_page=100" \
-              | python3 /tmp/pick_ver.py)
-            if [ -z "$VER" ]; then
-              echo "::error::无法获取上游版本"
-              exit 1
-            fi
-            echo "上游最新版本: $VER"
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "ver_num=${VER#v}" >> "$GITHUB_OUTPUT"
-
-          # 该版本 Release 已存在则跳过（除非 force）
-          if [ "${FORCE:-false}" = "true" ]; then
-            echo "force=true，强制重建"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          elif gh release view "$VER" --repo "$GITHUB_REPOSITORY" --json assets \
-                 --jq '.assets[].name' 2>/dev/null | grep -q '\.fpk$'; then
-            # 必须「Release 存在且真的带 .fpk 附件」才算已构建。
-            # 只看 Release 是否存在会在「Release 建了但包没传上去 / 附件被手动删除」时误跳过。
-            echo "Release $VER 已存在且带 .fpk 附件，跳过"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Release $VER 不存在或缺少 .fpk 附件，将重新构建"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          # 版本解析 + 跳过判定统一交给 Python 脚本：
+          # 之前用 shell 内的 heredoc+curl+gh 管道，set -euo pipefail 下一环失败就整体中断，
+          # 且日志看不出是哪一步（曾导致 "上游版本为空 + 17s 失败"）。
+          python3 scripts/resolve_version.py \
+            --repo "$UPSTREAM_REPO" \
+            --gh-repo "$GITHUB_REPOSITORY" \
+            --input-ver "${INPUT_VER:-}" \
+            --force "${FORCE:-false}" >> "$GITHUB_OUTPUT"
 
       # ---------- 2. 下载上游源码 ----------
       - name: Download upstream source
