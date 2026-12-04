@@ -278,52 +278,15 @@ jobs:
           **升级**：在应用内「关于我们 → 检查更新 → 一键更新」即可（会自动下载本 Release 的安装包并重装）
           EOF
 
-          # 创建或更新 Release。
-          # --draft=false / --latest 显式声明：gh 若因任何原因落到 draft，
-          # 草稿不会出现在 Releases 列表，用户会看到"没有发布"却以为成功。
-          if gh release view "$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release 已存在，上传/覆盖 asset"
-            gh release upload "$VER" "$FPK" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            echo "Release 不存在，创建新 Release"
-            gh release create "$VER" "$FPK" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "iPTV 飞牛 fpk $VER" \
-              --notes-file notes.md \
-              --draft=false \
-              --latest
-          fi
-
-          # ---- 结果验证（fail-closed）----
-          # 不能只信 gh 的退出码：实测出现过「命令返回 0、打印了 URL，但 Release 列表为空」。
-          if ! gh release view "$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::Release $VER 在创建命令返回后仍然查不到"
-            echo "--- 当前仓库 Release 列表 ---"
-            gh release list --repo "$GITHUB_REPOSITORY" --limit 10 || true
-            exit 1
-          fi
-
-          IS_DRAFT=$(gh release view "$VER" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
-          echo "isDraft=$IS_DRAFT"
-          if [ "$IS_DRAFT" = "true" ]; then
-            echo "::warning::Release 处于 draft 状态，正在转为正式发布"
-            gh release edit "$VER" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-            IS_DRAFT=$(gh release view "$VER" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
-            echo "转正式后 isDraft=$IS_DRAFT"
-            if [ "$IS_DRAFT" = "true" ]; then
-              echo "::error::Release 仍为 draft，请检查 token 权限或仓库限制"
-              exit 1
-            fi
-          fi
-
-          ASSETS=$(gh release view "$VER" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          echo "--- Release 附件 ---"
-          echo "$ASSETS"
-          if ! echo "$ASSETS" | grep -q '\.fpk$'; then
-            echo "::error::Release $VER 里没有 .fpk 附件"
-            exit 1
-          fi
-          echo "✅ 已发布并验证: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${VER}"
+          # 发布交给 REST API 脚本：gh CLI 曾出现「退出码 0 + 打印 URL，但 API 查不到
+          # Release」的情况（真实失败被吞掉）。脚本对每步打印 HTTP 状态码，
+          # 并在最后重新 GET 校验 draft/附件，任一不满足即非零退出。
+          python3 scripts/publish_release.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$VER" \
+            --file "$FPK" \
+            --title "iPTV 飞牛 fpk $VER" \
+            --notes-file notes.md
 
       - name: Summary
         if: always()
