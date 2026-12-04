@@ -13,6 +13,8 @@ payload/fpkroot/cmd/* text eol=lf
 *.yml   text eol=lf
 *.yaml  text eol=lf
 *.md    text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
 
 # 图片按二进制处理（不要做行尾转换/文本 diff）
 *.png  binary
