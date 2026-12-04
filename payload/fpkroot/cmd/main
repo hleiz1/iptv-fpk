@@ -1,0 +1,100 @@
+#!/bin/bash
+# fnOS iPTV 守护脚本（原生 fpk，Node 运行时与 Chromium 均内置）
+# 由 trim_app_center 以 start/stop/restart/status 调用；无参等同 start。
+set -u
+
+APP_ID="com.hleiz.iptv"
+
+# 应用根目录（app.tgz 解压处）。部分 fnOS 版本会把主体放到 target/ 子目录，做双候选。
+resolve_appdir() {
+  local cand
+  for cand in "${TRIM_APPDEST:-}" "${TRIM_APPDEST:-}/target" "${TRIM_APPDEST:-}/app"; do
+    [ -n "$cand" ] && [ -f "$cand/app.js" ] && { echo "$cand"; return 0; }
+  done
+  echo "${TRIM_APPDEST:-/var/apps/$APP_ID}"
+}
+
+APP_DIR="$(resolve_appdir)"
+DATA_DIR="${TRIM_PKGVAR:-$APP_DIR/data}/app_data"
+PORT="${TRIM_SERVICE_PORT:-1905}"
+LOG="${TRIM_TEMP_LOGFILE:-/tmp/fnos_iptv.log}"
+NODE_BIN="$APP_DIR/runtime/node/bin/node"
+PIDFILE="/tmp/fnos_iptv.pid"
+
+# fnOS 以子路径托管第三方应用：桌面「打开」跳到 /cgi/ThirdParty/<app>/index.cgi/
+# 该前缀需回传给后端（app.js 据此剥离路由前缀），否则后台「访问入口已变更」自动跳转与重启探活会 404。
+export FNPOS_BASE="/cgi/ThirdParty/${APP_ID}/index.cgi"
+
+# 一键自更新的 GitHub Release 仓库（可在系统环境变量覆盖，默认 hleiz/iptv-fpk）
+export FNPOS_UPDATE_REPO="${FNPOS_UPDATE_REPO:-hleiz/iptv-fpk}"
+
+# cmd 目录的绝对路径：后端 restart/apply-update 需要定位 cmd/main 与 cmd/apply-update.sh。
+# fnOS 里 cmd/ 在 outer（/var/apps/<id>/cmd），而 app.js 的 cwd 是 inner（@appcenter），二者不同，必须显式注入。
+# BASH_SOURCE[0] 始终指向脚本自身路径（比 $0 可靠：fnOS 可能以相对路径/bash cmd/main 调用）
+FNPOS_CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+export FNPOS_CMD_DIR
+
+# 持久数据目录（配置/账号/订阅/我的频道/台标/日志均落这里，升级不丢）
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+
+# 定位内置 Chromium（puppeteer 网页抓取模块使用，如纬来体育）
+CHROME_BIN="$(ls "$APP_DIR"/runtime/chromium/chrome/linux-*/chrome-linux64/chrome 2>/dev/null | head -1)"
+if [ -n "$CHROME_BIN" ] && [ -x "$CHROME_BIN" ]; then
+  export PUPPETEER_EXECUTABLE_PATH="$CHROME_BIN"
+fi
+
+# 应用运行时环境变量（映射 app 的 config.js 读取项）
+export mdataDir="$DATA_DIR"
+export mport="$PORT"
+# 说明：H265/HDR 保持上游默认(true)。若飞牛影视类播放器只有声音，可在后台「设置」关 menableH265。
+
+is_running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; }
+
+start() {
+  if is_running; then return 0; fi
+  rm -f "$PIDFILE"
+  if [ ! -x "$NODE_BIN" ]; then echo "FATAL: 内置 node 不存在 $NODE_BIN" >&2; return 1; fi
+  if [ ! -f "$APP_DIR/app.js" ]; then echo "FATAL: app.js 不存在 $APP_DIR" >&2; return 1; fi
+  cd "$APP_DIR" || return 1
+  # setsid + nohup + disown：避免 fnOS 父 shell 退出 / cgroup 清理时连带 SIGHUP 杀掉服务
+  local PRE=""; command -v setsid >/dev/null 2>&1 && PRE="setsid"
+  TRIM_APPDEST="$APP_DIR" $PRE nohup "$NODE_BIN" app.js >>"$LOG" 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"; disown $! 2>/dev/null || true
+  sleep 1
+  if kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then return 0; fi
+  echo "FATAL: 服务 1s 内退出，日志末尾：" >&2
+  tail -n 30 "$LOG" >&2
+  return 1
+}
+
+stop() {
+  local pid=""
+  [ -f "$PIDFILE" ] && pid="$(cat "$PIDFILE" 2>/dev/null)"
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    # 等待进程优雅退出（最多 5 秒），否则 SIGKILL
+    local i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 50 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$PIDFILE"
+}
+
+status() {
+  if is_running; then echo running; return 0; fi
+  echo stopped; return 3
+}
+
+case "${1:-}" in
+  start)   start;;
+  stop)    stop;;
+  restart) stop; start;;
+  status)  status;;
+  "")      start;;
+  *) echo "usage: $0 {start|stop|restart|status}" >&2; exit 1;;
+esac

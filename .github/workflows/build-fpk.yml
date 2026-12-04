@@ -1,0 +1,233 @@
+name: Build fnOS fpk from upstream
+
+# 上游 iptv 发新版本 -> 自动套 fnOS 补丁 -> 打包 .fpk -> 发 GitHub Release
+# 之后用户在自己的飞牛应用里点「一键更新」即可，无需本地打包。
+
+on:
+  # 每天检查一次上游是否有新 tag（UTC 20:00 = 北京时间 04:00）
+  schedule:
+    - cron: '0 20 * * *'
+  # 手动触发：可指定上游版本，留空则自动取最新
+  workflow_dispatch:
+    inputs:
+      upstream_version:
+        description: '指定上游版本（如 v5.6.1，留空=最新）'
+        required: false
+        type: string
+      force:
+        description: '强制重建（即使该版本 Release 已存在）'
+        required: false
+        type: boolean
+        default: false
+  # payload / 脚本改动后也重建当前最新版
+  push:
+    branches: [main]
+    paths:
+      - 'payload/**'
+      - 'scripts/**'
+      - '.github/workflows/build-fpk.yml'
+
+# 同一时间只跑一个，避免并发抢 Release
+concurrency:
+  group: build-fpk
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: akiralereal/iptv
+  APP_ID: com.hleiz.iptv
+  # 内置 Chromium 版本（上游升级 puppeteer 后可能需要调整，或用 repo 变量覆盖）
+  CHROME_VERSION: ${{ vars.CHROME_VERSION || '145.0.7632.67' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # ---------- 1. 决定要构建哪个上游版本 ----------
+      - name: Resolve upstream version
+        id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VER: ${{ inputs.upstream_version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VER:-}" ]; then
+            VER="$INPUT_VER"
+            echo "使用手动指定版本: $VER"
+          else
+            # 取上游最新 tag（按版本号排序，避免拿到非 semver 的 tag）
+            VER=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/tags?per_page=100" \
+              | python3 -c "
+          import json,sys,re
+          tags=[t['name'] for t in json.load(sys.stdin)]
+          def key(v):
+              v=v.lstrip('v')
+              return [int(x) if x.isdigit() else 0 for x in re.split(r'[.\-]', v)]
+          sem=[t for t in tags if re.fullmatch(r'v?\d+(\.\d+)+', t)]
+          print(max(sem, key=key) if sem else '')
+          ")
+            if [ -z "$VER" ]; then
+              echo "::error::无法获取上游版本"
+              exit 1
+            fi
+            echo "上游最新版本: $VER"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "ver_num=${VER#v}" >> "$GITHUB_OUTPUT"
+
+          # 该版本 Release 已存在则跳过（除非 force）
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "force=true，强制重建"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $VER 已存在，跳过"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------- 2. 下载上游源码 ----------
+      - name: Download upstream source
+        if: steps.ver.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p upstream
+          URL="https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/refs/tags/${VER}"
+          echo "下载 $URL"
+          curl -fsSL --retry 3 --retry-delay 5 "$URL" -o upstream.tar.gz
+          tar xzf upstream.tar.gz -C upstream --strip-components=1
+          echo "--- 上游版本自检 ---"
+          python3 -c "import json;print('package.json version:',json.load(open('upstream/package.json'))['version'])"
+
+      # ---------- 3. 套 fnOS 补丁（锚点不唯一/找不到 => 直接失败） ----------
+      - name: Apply fnOS patches
+        if: steps.ver.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          echo "::group::anchors check"
+          python3 scripts/fnos_patch.py upstream --check
+          echo "::endgroup::"
+          python3 scripts/fnos_patch.py upstream
+
+      # ---------- 4. 安装依赖 ----------
+      - name: npm ci
+        if: steps.ver.outputs.skip == 'false'
+        working-directory: upstream
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci --omit=dev --no-audit --no-fund
+          else
+            npm install --omit=dev --no-audit --no-fund
+          fi
+          node -e "import('node-fetch').then(()=>console.log('deps OK'))"
+
+      # ---------- 5. 运行时（Node + Chromium），带缓存 ----------
+      - name: Cache runtime
+        if: steps.ver.outputs.skip == 'false'
+        id: rt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            upstream/runtime/node
+            upstream/runtime/chromium
+          key: runtime-node${{ vars.NODE_MAJOR || '22' }}-chrome${{ env.CHROME_VERSION }}
+
+      - name: Fetch runtime
+        if: steps.ver.outputs.skip == 'false'
+        env:
+          CHROME_VERSION: ${{ env.CHROME_VERSION }}
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_runtime.py --dest upstream --upstream upstream \
+            --chrome-version "$CHROME_VERSION"
+
+      # ---------- 6. 打包 ----------
+      - name: Build fpk
+        if: steps.ver.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          python3 scripts/build_fpk.py --app upstream --payload payload --out dist
+          ls -lh dist/
+
+      # ---------- 7. 校验（不通过就不发 Release） ----------
+      - name: Verify fpk
+        if: steps.ver.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          FPK=$(ls dist/*.fpk | head -1)
+          echo "校验: $FPK"
+          python3 scripts/verify_fpk.py "$FPK"
+
+      # ---------- 8. 发布 Release ----------
+      - name: Publish release
+        if: steps.ver.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          FPK=$(ls dist/*.fpk | head -1)
+          NAME=$(basename "$FPK")
+          SIZE=$(du -h "$FPK" | cut -f1)
+
+          cat > notes.md <<EOF
+          ## iPTV 飞牛 fpk $VER
+
+          由 GitHub Actions 从上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 的 \`${VER}\` 源码自动构建。
+
+          - 内置 Node + Chromium 运行时，无需 NAS 预装环境
+          - 已应用飞牛适配补丁（子路径路由、重启拉起、一键自更新）
+          - 安装包：\`${NAME}\`（${SIZE}）
+
+          ### 安装方式
+          **新装**：飞牛 App Center → 手动安装 → 上传本 Release 里的 \`.fpk\`
+
+          **升级**：在应用内「关于我们 → 检查更新 → 一键更新」即可（会自动下载本 Release 的安装包并重装）
+          EOF
+
+          if gh release view "$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release 已存在，上传/覆盖 asset"
+            gh release upload "$VER" "$FPK" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$VER" "$FPK" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "iPTV 飞牛 fpk $VER" \
+              --notes-file notes.md
+          fi
+          echo "已发布: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${VER}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### 构建结果"
+            if [ "${{ steps.ver.outputs.skip }}" = "true" ]; then
+              echo "- 版本 \`${{ steps.ver.outputs.version }}\` 的 Release 已存在，本次跳过。"
+            else
+              echo "- 上游版本：\`${{ steps.ver.outputs.version }}\`"
+              echo "- 产物：\`dist/*.fpk\`"
+              echo "- 若失败，多半是**上游改动导致补丁锚点失效** —— 需要更新 \`scripts/fnos_patch.py\`。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

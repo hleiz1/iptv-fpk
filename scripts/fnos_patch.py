@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+把 fnOS（飞牛）适配补丁应用到上游 iptv 源码。
+
+设计原则（fail-closed，宁红不坏包）：
+- 每个补丁用「唯一锚点」精确匹配；锚点在源码里出现次数 != 1 即判定失败并 exit 1。
+- 已经打过补丁（检测到标记串）→ 判定为「重复应用」也 exit 1，不静默跳过。
+- 任一补丁失败立即终止，不产出半成品包。
+
+用法：
+    python3 fnos_patch.py <上游源码目录> [--check]
+
+    --check  只检查所有锚点是否可命中，不写文件（CI 里可用于探测上游是否大改）
+"""
+import sys
+import os
+import io
+
+# ============================================================
+# 补丁定义
+# 每项: (名称, 文件相对路径, 锚点原文, 替换后内容)
+# 锚点必须在上游源码里唯一出现，否则失败。
+# ============================================================
+
+PATCHES = []
+
+
+def patch(name, file, old, new):
+    PATCHES.append((name, file, old, new))
+
+
+# ---------- app.js: 1. 补 import ----------
+patch(
+    "app.js: import spawn/stream 用于 restart 与一键更新",
+    "app.js",
+    'import http from "node:http"\n'
+    "import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'",
+    'import http from "node:http"\n'
+    'import { spawn } from "node:child_process"\n'
+    'import { Readable } from "node:stream"\n'
+    'import { pipeline } from "node:stream/promises"\n'
+    'import { createWriteStream } from "node:fs"\n'
+    "import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'",
+)
+
+# ---------- app.js: 2. fnOS 工具函数 + 子路径剥离 ----------
+FNOS_HELPERS = '''/**
+ * fnOS 子路径兼容：第三方应用被托管在 /cgi/ThirdParty/<app>/index.cgi/ 下。
+ * 这里把该前缀从请求路径剥掉，让后续所有路由/鉴权都基于「干净路径」工作。
+ * - 优先用环境变量 FNPOS_BASE（由 cmd/main 注入，形如 /cgi/ThirdParty/com.hleiz.iptv/index.cgi）
+ * - 未设置时自动探测以 /cgi/ThirdParty/ 开头、含 /index.cgi 的请求
+ * 直连（不带前缀）访问时原样返回，不影响裸跑/反代部署。
+ */
+function fnosBasePrefix() {
+  const base = process.env.FNPOS_BASE || ''
+  // 注意：返回的前缀不带末尾斜杠，否则下方 u.slice(p.length) 会把干净路径的首个
+  // 斜杠也切掉（如 /admin -> admin），导致路由全部落到 channel() 而 500。
+  return base ? base.replace(/\\/+$/, '') : ''
+}
+function stripFnosPrefix(u) {
+  const p = fnosBasePrefix()
+  if (p && u.startsWith(p)) return u.slice(p.length) || '/'
+  if (/^\\/cgi\\/ThirdParty\\/[^/]+\\/index\\.cgi/.test(u)) {
+    const rest = u.slice(u.indexOf('/index.cgi') + '/index.cgi'.length)
+    return rest || '/'
+  }
+  return u
+}
+
+/**
+ * fnOS cmd/ 目录定位：fnOS 里 cmd/ 在 outer（/var/apps/<id>/cmd），而 app.js 的 cwd
+ * 是 inner（@appcenter），二者不同，必须多候选探测。优先 FNPOS_CMD_DIR（cmd/main 注入）。
+ */
+function fnosCmdDirs() {
+  const dirs = []
+  if (process.env.FNPOS_CMD_DIR) dirs.push(process.env.FNPOS_CMD_DIR)
+  const m = (process.env.FNPOS_BASE || '').match(/^\\/cgi\\/ThirdParty\\/([^/]+)\\/index\\.cgi/)
+  const appId = m ? m[1] : 'com.hleiz.iptv'
+  dirs.push(`/var/apps/${appId}/cmd`)
+  dirs.push(`/vol1/@appcenter/${appId}/cmd`)
+  dirs.push(`${process.cwd()}/cmd`)
+  return dirs
+}
+function fnosCmdPath(name) {
+  const dirs = fnosCmdDirs()
+  for (const d of dirs) {
+    const p = `${d.replace(/\\/+$/, '')}/${name}`
+    if (existsSync(p)) return p
+  }
+  return `${dirs[0].replace(/\\/+$/, '')}/${name}`
+}
+/** 是否运行在飞牛 fpk 环境（供 check-update / apply-update 统一判据） */
+function isFnosDeploy() {
+  return !!(process.env.FNPOS_CMD_DIR || process.env.FNPOS_BASE) || existsSync(fnosCmdPath('main'))
+}
+
+/**
+ * fnOS 一键自更新：从 GitHub Release 找到新版 .fpk 并下载，随后交给 cmd/apply-update.sh
+ * 在后台完成 appcenter-cli 重装（重装会杀掉本进程，故必须 detached）。
+ */
+async function applyFnosUpdate(targetVersion) {
+  const repo = (process.env.FNPOS_UPDATE_REPO || 'hleiz/iptv-fpk').trim()
+  if (!/^[\\w.-]+\\/[\\w.-]+$/.test(repo)) throw new Error(`更新仓库配置非法: ${repo}`)
+  const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`
+
+  // GitHub API 国内时通时不通，按镜像回退
+  const apiMirrors = [
+    u => u,
+    u => u.replace('https://api.github.com/', 'https://ghfast.top/https://api.github.com/'),
+    u => u.replace('https://api.github.com/', 'https://gh-proxy.com/https://api.github.com/'),
+  ]
+  let release = null
+  let lastErr = null
+  for (const transform of apiMirrors) {
+    const url = transform(apiUrl)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 8000)
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'iptv-fpk-updater', 'Accept': 'application/vnd.github+json' },
+        signal: controller.signal
+      })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      release = await resp.json()
+      break
+    } catch (e) {
+      lastErr = e
+      printYellow(`Release API ${url} 失败: ${e.message}`)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  if (!release) {
+    const status = lastErr?.message || ''
+    if (/404/.test(status)) {
+      throw new Error(`更新仓库 ${repo} 还没有任何 Release。请先在该仓库创建 Release 并上传打包好的 .fpk 安装包，再点一键更新`)
+    }
+    throw new Error(`无法访问 GitHub Release: ${status || '网络不可用'}`)
+  }
+
+  // 选 asset：优先精确匹配目标版本的 .fpk，否则取第一个 .fpk
+  const assets = Array.isArray(release.assets) ? release.assets : []
+  const fpks = assets.filter(a => /\\.fpk$/i.test(a.name || ''))
+  if (fpks.length === 0) throw new Error(`Release ${release.tag_name || ''} 中没有 .fpk 安装包，请在该 Release 上传打包好的 .fpk 后重试`)
+  let asset = fpks[0]
+  if (targetVersion) {
+    const exact = fpks.find(a => (a.name || '').includes(targetVersion))
+    if (exact) asset = exact
+  }
+
+  // 下载 .fpk 到数据目录（多镜像）
+  const updateDir = dataPath('_update')
+  mkdirSync(updateDir, { recursive: true })
+  const dest = `${updateDir}/${asset.name}`
+  const rawUrl = asset.browser_download_url
+  const dlMirrors = [
+    u => u,
+    u => u.replace('https://github.com/', 'https://ghfast.top/https://github.com/'),
+    u => u.replace('https://github.com/', 'https://gh-proxy.com/https://github.com/'),
+  ]
+  let downloaded = false
+  let dlErr = null
+  for (const transform of dlMirrors) {
+    const url = transform(rawUrl)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 300000)
+    try {
+      printBlue(`下载新版安装包: ${asset.name} (${Math.round((asset.size || 0) / 1048576)}MB) <- ${new URL(url).host}`)
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'iptv-fpk-updater' },
+        signal: controller.signal
+      })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      await pipeline(Readable.fromWeb(resp.body), createWriteStream(dest))
+      downloaded = true
+      break
+    } catch (e) {
+      dlErr = e
+      printYellow(`下载镜像 ${new URL(url).host} 失败: ${e.message}`)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  if (!downloaded) throw dlErr || new Error('所有下载镜像均失败')
+
+  // 触发后台重装脚本（detached）：先校验脚本存在，避免白下载 300MB
+  const applyScript = fnosCmdPath('apply-update.sh')
+  if (!existsSync(applyScript)) throw new Error('缺少 cmd/apply-update.sh，无法完成重装')
+  const child = spawn(applyScript, [dest], { detached: true, stdio: ['ignore', 'ignore', 'ignore'] })
+  child.unref()
+
+  return {
+    success: true,
+    downloaded: asset.name,
+    version: release.tag_name || '',
+    releaseUrl: release.html_url || `https://github.com/${repo}/releases/latest`,
+    message: '新版安装包已下载，正在后台安装，服务将短暂中断后自动恢复'
+  }
+}
+
+async function handleRequest(req, res) {
+
+  // 获取请求方法、URL 和请求头
+  let { method, url, headers } = req;
+
+  // fnOS 子路径兼容：剥离 /cgi/ThirdParty/<app>/index.cgi 前缀
+  url = stripFnosPrefix(url)
+
+  // 清理 URL，去除查询参数
+  const urlPath = url.split('?')[0]'''
+
+patch(
+    "app.js: 注入 fnOS 工具函数 + 请求路径前缀剥离",
+    "app.js",
+    "async function handleRequest(req, res) {\n"
+    "\n"
+    "  // 获取请求方法、URL 和请求头\n"
+    "  let { method, url, headers } = req;\n"
+    "\n"
+    "  // 清理 URL，去除查询参数\n"
+    "  const urlPath = url.split('?')[0]",
+    FNOS_HELPERS,
+)
+
+# ---------- app.js: 3. 桌面根路径直接进后台 ----------
+patch(
+    "app.js: 根路径 / 也渲染管理后台（飞牛桌面落地页）",
+    "app.js",
+    "  // 管理后台路由（路径可自定义，默认 /admin；支持 /<adminPath> 和 /密码/<adminPath>）\n"
+    "  if (routePath === `/${adminPath}`) {",
+    "  // 管理后台路由（路径可自定义，默认 /admin；支持 /<adminPath> 和 /密码/<adminPath>）\n"
+    "  // fnOS 落地页：访问应用根路径（/ 或 /cgi/ThirdParty/<app>/index.cgi/）也直接进管理后台\n"
+    "  if (routePath === '/' || routePath === `/${adminPath}`) {",
+)
+
+# ---------- app.js: 4. restart 在 fnOS 下自行拉起 ----------
+patch(
+    "app.js: /api/restart 在 fnOS 下调用 cmd/main restart",
+    "app.js",
+    '      // 2秒后退出进程。注意：本进程仅退出，不会自我拉起，\n'
+    '      // 依赖外部守护进程（Docker restart:always / pm2 / systemd）重新启动。\n'
+    "      setTimeout(() => {\n"
+    '        printMagenta("正在退出进程，等待守护进程（Docker/pm2/systemd）拉起...")\n'
+    "        void shutdownProcess()\n"
+    "      }, 2000)",
+    "      // 2秒后退出进程。Docker/pm2/systemd 环境由外部守护进程拉起；\n"
+    "      // fnOS 原生 fpk 环境调用 cmd/main restart 完成 stop+start，避免退出后无人拉起。\n"
+    "      setTimeout(() => {\n"
+    "        const mainScript = fnosCmdPath('main')\n"
+    "        if (existsSync(mainScript)) {\n"
+    '          printMagenta("调用 cmd/main restart 重启服务...")\n'
+    "          try {\n"
+    "            const child = spawn(mainScript, ['restart'], {\n"
+    "              detached: true,\n"
+    "              stdio: ['ignore', 'ignore', 'ignore']\n"
+    "            })\n"
+    "            child.unref()\n"
+    "            // 不主动 exit：cmd/main stop 会读取 PIDFILE 发信号结束本进程并拉起新的，\n"
+    "            // 避免新旧进程竞争或旧进程退出后无人拉起。\n"
+    "            return\n"
+    "          } catch (e) {\n"
+    "            printRed(`调用 cmd/main restart 失败: ${e.message}`)\n"
+    "          }\n"
+    "        }\n"
+    '        printMagenta("正在退出进程，等待外部守护进程（Docker/pm2/systemd）拉起...")\n'
+    "        void shutdownProcess()\n"
+    "      }, 2000)",
+)
+
+# ---------- app.js: 5. check-update 告知部署类型 ----------
+patch(
+    "app.js: /api/check-update 返回 deployType/releaseRepo",
+    "app.js",
+    "        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })\n"
+    "        res.end(JSON.stringify({ success: true, currentVersion, latestVersion, hasUpdate }))\n"
+    "        printGreen(`当前版本: ${currentVersion}, 最新版本: ${latestVersion}${hasUpdate ? ' (有更新)' : ' (已是最新)'}`)",
+    "        // fnOS 原生 fpk 特有：告知前端走一键更新（而非 docker 命令）\n"
+    "        const isFnosPkg = isFnosDeploy()\n"
+    "        const releaseRepo = process.env.FNPOS_UPDATE_REPO || 'hleiz/iptv-fpk'\n"
+    "        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })\n"
+    "        res.end(JSON.stringify({ success: true, currentVersion, latestVersion, hasUpdate, deployType: isFnosPkg ? 'fnos' : 'other', releaseRepo }))\n"
+    "        printGreen(`当前版本: ${currentVersion}, 最新版本: ${latestVersion}${hasUpdate ? ' (有更新)' : ' (已是最新)'}${isFnosPkg ? ' [fnOS fpk]' : ''}`)",
+)
+
+# ---------- app.js: 6. 新增 /api/apply-update 路由 ----------
+patch(
+    "app.js: 新增 /api/apply-update 一键更新路由",
+    "app.js",
+    '        printRed(`检查更新失败: ${error.message}`)\n'
+    "      }\n"
+    "      return\n"
+    "    }\n"
+    "\n"
+    "    if (routePath === '/api/my-playlist-config' && method === 'POST') {",
+    '        printRed(`检查更新失败: ${error.message}`)\n'
+    "      }\n"
+    "      return\n"
+    "    }\n"
+    "\n"
+    "    // fnOS 一键自更新：下载 GitHub Release 里的新版 .fpk 并触发后台重装\n"
+    "    if (routePath === '/api/apply-update' && method === 'POST') {\n"
+    "      if (!isFnosDeploy()) {\n"
+    "        res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' });\n"
+    "        res.end(JSON.stringify({ success: false, message: '当前部署不是飞牛 fpk，不支持应用内更新' }));\n"
+    "        return\n"
+    "      }\n"
+    "      try {\n"
+    "        let targetVersion = ''\n"
+    "        try {\n"
+    "          const body = await readBody(req)\n"
+    "          if (body) targetVersion = (JSON.parse(body).version || '').trim()\n"
+    "        } catch { /* 空 body OK，取最新 */ }\n"
+    "        const result = await applyFnosUpdate(targetVersion)\n"
+    "        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });\n"
+    "        res.end(JSON.stringify(result));\n"
+    "      } catch (error) {\n"
+    '        printRed(`一键更新失败: ${error.message}`)\n'
+    "        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });\n"
+    "        res.end(JSON.stringify({ success: false, message: error.message }));\n"
+    "      }\n"
+    "      return\n"
+    "    }\n"
+    "\n"
+    "    if (routePath === '/api/my-playlist-config' && method === 'POST') {",
+)
+
+# ---------- admin.html: 1. API_PREFIX 修正 ----------
+patch(
+    "admin.html: API_PREFIX 兼容 /index.cgi 根路径",
+    "web/admin.html",
+    "        // 管理页位于 /<adminPath> 或 /<pass>/<adminPath>，API 前缀 = 去掉 URL 最后一段（管理页路径段）。\n"
+    "        // 这样无论管理页改成什么名字都成立：/admin→''，/secret→''，/密码/secret→'/密码'。\n"
+    "        const API_PREFIX = window.location.pathname.replace(/\\/[^/]+$/, '');",
+    "        // API 前缀：兼容飞牛子路径 /cgi/ThirdParty/<app>/index.cgi/、自定义后台路径、密码前缀。\n"
+    "        // 关键修正：桌面入口直接打开根路径时 pathname 以 /index.cgi 结尾，原 replace 会把它剥掉，\n"
+    "        // 导致后续所有 /api/* 请求 404/Failed to fetch。\n"
+    "        const API_PREFIX = (() => {\n"
+    "            let p = window.location.pathname;\n"
+    "            p = p.replace(/\\/+$/, '');\n"
+    "            if (p.endsWith('/index.cgi')) return p;\n"
+    "            return p.replace(/\\/[^/]+$/, '');\n"
+    "        })();",
+)
+
+# ---------- admin.html: 2. checkUpdate 走 fpk 分支 ----------
+patch(
+    "admin.html: checkUpdate 区分 fpk/docker 更新方式",
+    "web/admin.html",
+    "                updateInfo.style.display = 'block';\n"
+    "                if (result.hasUpdate) {\n"
+    "                    versionEl.textContent = `v${result.currentVersion}`;\n"
+    "                    updateInfo.style.color = '#fa8c16';\n"
+    "                    updateInfo.innerHTML = `发现新版本 <strong>v${result.latestVersion}</strong>！请在宿主机执行 <code style=\"background:var(--ui-surface-soft);padding:2px 6px;border-radius:3px;\">docker compose pull && docker compose up -d</code> 更新`;\n"
+    "                } else {",
+    "                updateInfo.style.display = 'block';\n"
+    "                if (result.hasUpdate) {\n"
+    "                    versionEl.textContent = `v${result.currentVersion}`;\n"
+    "                    updateInfo.style.color = '#fa8c16';\n"
+    "                    if (result.deployType === 'fnos') {\n"
+    "                        // 飞牛 fpk：从配置的 GitHub Release 下载新版安装包并自动重装\n"
+    "                        const relUrl = `https://github.com/${result.releaseRepo || 'hleiz/iptv-fpk'}/releases/latest`;\n"
+    "                        updateInfo.innerHTML = `发现新版本 <strong>v${result.latestVersion}</strong>！` +\n"
+    "                            `<div style=\"margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;\">` +\n"
+    "                            `<button class=\"btn btn-sm btn-primary\" onclick=\"applyUpdate('${result.latestVersion}')\" id=\"applyUpdateBtn\">⬆️ 一键更新</button>` +\n"
+    "                            `<a href=\"${relUrl}\" target=\"_blank\" rel=\"noopener\" style=\"font-size:12px;\">查看 Release</a>` +\n"
+    "                            `</div>` +\n"
+    "                            `<div style=\"margin-top:6px;font-size:12px;color:var(--ui-text-muted,#888);\">更新期间服务会中断约 10-30 秒后自动恢复，配置与频道不会丢失。请先在 Release 页面上传对应版本的 .fpk 安装包。</div>`;\n"
+    "                    } else {\n"
+    "                        updateInfo.innerHTML = `发现新版本 <strong>v${result.latestVersion}</strong>！请在宿主机执行 <code style=\"background:var(--ui-surface-soft);padding:2px 6px;border-radius:3px;\">docker compose pull && docker compose up -d</code> 更新`;\n"
+    "                    }\n"
+    "                } else {",
+)
+
+# ---------- admin.html: 3. 新增 applyUpdate 函数 ----------
+patch(
+    "admin.html: 新增 applyUpdate 一键更新前端逻辑",
+    "web/admin.html",
+    "            } finally {\n"
+    "                updateBtn.disabled = false;\n"
+    "                updateBtn.textContent = '检查更新';\n"
+    "            }\n"
+    "        }\n"
+    "\n"
+    "        // 重启服务",
+    "            } finally {\n"
+    "                updateBtn.disabled = false;\n"
+    "                updateBtn.textContent = '检查更新';\n"
+    "            }\n"
+    "        }\n"
+    "\n"
+    "        // 飞牛 fpk 一键自更新：触发后端下载 + appcenter-cli 重装\n"
+    "        async function applyUpdate(version) {\n"
+    "            const btn = document.getElementById('applyUpdateBtn');\n"
+    "            const info = document.getElementById('updateInfo');\n"
+    "            if (btn) { btn.disabled = true; btn.textContent = '正在更新...'; }\n"
+    "            if (info) {\n"
+    "                info.style.color = '#fa8c16';\n"
+    "                info.innerHTML = '⬇️ 正在下载新版安装包并安装，服务将在片刻后中断并自动恢复。请勿关闭页面…';\n"
+    "            }\n"
+    "            try {\n"
+    "                const resp = await fetch(API_PREFIX + '/api/apply-update', {\n"
+    "                    method: 'POST',\n"
+    "                    headers: { 'Content-Type': 'application/json' },\n"
+    "                    body: JSON.stringify({ version: version || '' })\n"
+    "                });\n"
+    "                const result = await resp.json();\n"
+    "                if (!result.success) {\n"
+    "                    if (info) { info.style.color = '#ff4d4f'; info.textContent = '更新失败: ' + result.message; }\n"
+    "                    if (btn) { btn.disabled = false; btn.textContent = '⬆️ 重试一键更新'; }\n"
+    "                    return;\n"
+    "                }\n"
+    "                if (info) {\n"
+    "                    info.style.color = '#52c41a';\n"
+    "                    info.innerHTML = `✅ ${result.message}<br><span style=\"font-size:12px;\">安装包: ${result.downloaded || ''} ${result.version || ''}</span>`;\n"
+    "                }\n"
+    "                // 轮询等待服务恢复，恢复后跳回后台\n"
+    "                (async () => {\n"
+    "                    const deadline = Date.now() + 90000;\n"
+    "                    while (Date.now() < deadline) {\n"
+    "                        try {\n"
+    "                            const r = await fetch(API_PREFIX + '/api/system-config', { cache: 'no-store' });\n"
+    "                            if (r.status !== 502 && r.status !== 503 && r.status !== 504) {\n"
+    "                                setTimeout(() => { location.href = API_PREFIX + '/admin'; }, 1500);\n"
+    "                                return;\n"
+    "                            }\n"
+    "                        } catch (e) { /* 服务还没起来，继续等 */ }\n"
+    "                        await new Promise(r => setTimeout(r, 2000));\n"
+    "                    }\n"
+    "                    if (info) {\n"
+    "                        info.style.color = '#ff4d4f';\n"
+    "                        info.innerHTML += '<br><span style=\"font-size:12px;\">等待服务恢复超时，请到飞牛应用中心确认应用状态。</span>';\n"
+    "                    }\n"
+    "                })();\n"
+    "            } catch (error) {\n"
+    "                if (info) { info.style.color = '#ff4d4f'; info.textContent = '更新请求失败: ' + error.message; }\n"
+    "                if (btn) { btn.disabled = false; btn.textContent = '⬆️ 重试一键更新'; }\n"
+    "            }\n"
+    "        }\n"
+    "\n"
+    "        // 重启服务",
+)
+
+# ---------- systemConfigAPI.js: entry/apiPrefix 带 fpk 前缀 ----------
+patch(
+    "systemConfigAPI.js: entry/apiPrefix 带 FNPOS_BASE 前缀",
+    "utils/systemConfigAPI.js",
+    "      entry: '/' + [pass, adminPath].filter(Boolean).join('/'),\n"
+    "      apiPrefix: pass ? '/' + pass : ''",
+    "      entry: (process.env.FNPOS_BASE ? process.env.FNPOS_BASE.replace(/\\/+$/, '') : '') + '/' + [pass, adminPath].filter(Boolean).join('/'),\n"
+    "      apiPrefix: (process.env.FNPOS_BASE ? process.env.FNPOS_BASE.replace(/\\/+$/, '') : '') + (pass ? '/' + pass : '')",
+)
+
+# 补丁已应用后的标记串（用于幂等检测）
+ALREADY_MARKERS = [
+    ("app.js", "function fnosBasePrefix"),
+    ("web/admin.html", "p.endsWith('/index.cgi')"),
+    ("utils/systemConfigAPI.js", "FNPOS_BASE"),
+]
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("用法: python3 fnos_patch.py <上游源码目录> [--check]", file=sys.stderr)
+        return 2
+    src = sys.argv[1]
+    check_only = "--check" in sys.argv
+
+    if not os.path.isdir(src):
+        print(f"[FAIL] 源码目录不存在: {src}", file=sys.stderr)
+        return 1
+
+    # 幂等检测：已打过补丁则报错（避免重复插入）
+    for rel, marker in ALREADY_MARKERS:
+        p = os.path.join(src, rel)
+        if not os.path.isfile(p):
+            print(f"[FAIL] 缺少文件: {rel}", file=sys.stderr)
+            return 1
+        with io.open(p, "r", encoding="utf-8", errors="replace") as f:
+            if marker in f.read():
+                print(f"[FAIL] {rel} 已包含补丁标记 '{marker}'，疑似重复应用补丁。"
+                      f"请在干净的上游源码上运行。", file=sys.stderr)
+                return 1
+
+    print(f"=== 应用 fnOS 适配补丁（共 {len(PATCHES)} 处）到 {src} ===")
+    if check_only:
+        print("  [check 模式] 只校验锚点，不写文件")
+
+    # 第一轮：全部校验锚点唯一性（不写盘），任一失败即中止
+    plan = []
+    for name, rel, old, new in PATCHES:
+        p = os.path.join(src, rel)
+        if not os.path.isfile(p):
+            print(f"[FAIL] {name}", file=sys.stderr)
+            print(f"       文件不存在: {rel}", file=sys.stderr)
+            return 1
+        with io.open(p, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        cnt = content.count(old)
+        if cnt != 1:
+            print(f"[FAIL] {name}", file=sys.stderr)
+            print(f"       锚点在 {rel} 中出现 {cnt} 次（要求恰好 1 次）。", file=sys.stderr)
+            print(f"       上游可能已改动此处。锚点片段：", file=sys.stderr)
+            snippet = old.strip().splitlines()
+            for line in snippet[:4]:
+                print(f"         | {line}", file=sys.stderr)
+            if len(snippet) > 4:
+                print(f"         | ... ({len(snippet)} 行)", file=sys.stderr)
+            return 1
+        plan.append((name, rel, old, new, content))
+        print(f"  OK   {name}")
+
+    if check_only:
+        print(f"\n=== 全部 {len(PATCHES)} 处锚点均可命中（未写文件）===")
+        return 0
+
+    # 第二轮：按文件聚合后写盘（同一文件多处补丁需顺序应用）
+    by_file = {}
+    for name, rel, old, new, content in plan:
+        by_file.setdefault(rel, []).append((name, old, new))
+
+    for rel, items in by_file.items():
+        p = os.path.join(src, rel)
+        with io.open(p, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        for name, old, new in items:
+            if content.count(old) != 1:
+                print(f"[FAIL] {name}：写盘阶段锚点不再唯一（同一文件内补丁相互影响）", file=sys.stderr)
+                return 1
+            content = content.replace(old, new, 1)
+        with io.open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        print(f"  写入 {rel}（{len(items)} 处补丁）")
+
+    print(f"\n=== 补丁应用完成：{len(PATCHES)} 处 ===")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

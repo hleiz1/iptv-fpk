@@ -1,0 +1,6 @@
+#!/bin/bash
+# 卸载前置：停止服务。
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+"$HERE/main" stop >/dev/null 2>&1 || true
+exit 0

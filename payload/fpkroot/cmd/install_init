@@ -1,0 +1,12 @@
+#!/bin/bash
+# 安装前置（root 上下文）：清理残留进程（幂等），并以 root 身份创建持久数据目录。
+# install_callback 以应用用户运行、无权限建 /vol3/@appdata/<id> 父目录，故数据目录必须在此建。
+set -u
+APP_ID="com.hleiz.iptv"
+if [ -n "${TRIM_PKGVAR:-}" ]; then
+  mkdir -p "${TRIM_PKGVAR}/app_data" 2>/dev/null || true
+  chown -R "${APP_ID}:${APP_ID}" "${TRIM_PKGVAR}" 2>/dev/null || true
+fi
+HERE="$(cd "$(dirname "$0")" && pwd)"
+"$HERE/main" stop >/dev/null 2>&1 || true
+exit 0

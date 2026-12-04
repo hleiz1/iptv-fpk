@@ -1,0 +1,8 @@
+#!/bin/bash
+# 升级后置：解压完成，启动新版本服务。
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+MAIN="$HERE/main"
+chmod +x "$MAIN" 2>/dev/null || true
+"$MAIN" status >/dev/null 2>&1 || "$MAIN" start >/dev/null 2>&1 || true
+exit 0

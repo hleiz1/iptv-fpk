@@ -1,0 +1,15 @@
+# 构建中间产物
+dist/
+upstream/
+app/
+*.tar.gz
+*.tgz
+
+# 运行时（由 fetch_runtime.py 下载，体积大不入库）
+runtime/
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
