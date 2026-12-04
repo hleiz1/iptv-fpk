@@ -23,11 +23,11 @@
 
 ## 一次性配置（只需做一遍）
 
-1. 建一个 GitHub 仓库（例如 `hleiz/iptv-fpk`），把本目录 push 上去。
+1. 建一个 GitHub 仓库（例如 `hleiz1/iptv-fpk`），把本目录 push 上去。
 2. 确认 Actions 已启用：**Settings → Actions → General → Workflow permissions → Read and write**。
 3. 在仓库 **Actions** 页手动跑一次 `Build fnOS fpk from upstream`（`upstream_version` 留空 = 取上游最新）。
 4. 首次构建成功后会在 **Releases** 生成 `v<版本>` 与 `.fpk` 附件。
-5. 若你的仓库名不是 `hleiz/iptv-fpk`，改两个地方：
+5. 若你的仓库名不是 `hleiz1/iptv-fpk`，改两个地方：
    - `payload/fpkroot/cmd/main` 里 `FNPOS_UPDATE_REPO`
    - 或者更简单：在飞牛上给应用进程设同名环境变量 `FNPOS_UPDATE_REPO=owner/repo`
 

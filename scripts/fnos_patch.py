@@ -100,7 +100,7 @@ function isFnosDeploy() {
  * 在后台完成 appcenter-cli 重装（重装会杀掉本进程，故必须 detached）。
  */
 async function applyFnosUpdate(targetVersion) {
-  const repo = (process.env.FNPOS_UPDATE_REPO || 'hleiz/iptv-fpk').trim()
+  const repo = (process.env.FNPOS_UPDATE_REPO || 'hleiz1/iptv-fpk').trim()
   if (!/^[\\w.-]+\\/[\\w.-]+$/.test(repo)) throw new Error(`更新仓库配置非法: ${repo}`)
   const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`
 
@@ -277,7 +277,7 @@ patch(
     "        printGreen(`当前版本: ${currentVersion}, 最新版本: ${latestVersion}${hasUpdate ? ' (有更新)' : ' (已是最新)'}`)",
     "        // fnOS 原生 fpk 特有：告知前端走一键更新（而非 docker 命令）\n"
     "        const isFnosPkg = isFnosDeploy()\n"
-    "        const releaseRepo = process.env.FNPOS_UPDATE_REPO || 'hleiz/iptv-fpk'\n"
+    "        const releaseRepo = process.env.FNPOS_UPDATE_REPO || 'hleiz1/iptv-fpk'\n"
     "        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })\n"
     "        res.end(JSON.stringify({ success: true, currentVersion, latestVersion, hasUpdate, deployType: isFnosPkg ? 'fnos' : 'other', releaseRepo }))\n"
     "        printGreen(`当前版本: ${currentVersion}, 最新版本: ${latestVersion}${hasUpdate ? ' (有更新)' : ' (已是最新)'}${isFnosPkg ? ' [fnOS fpk]' : ''}`)",
@@ -359,7 +359,7 @@ patch(
     "                    updateInfo.style.color = '#fa8c16';\n"
     "                    if (result.deployType === 'fnos') {\n"
     "                        // 飞牛 fpk：从配置的 GitHub Release 下载新版安装包并自动重装\n"
-    "                        const relUrl = `https://github.com/${result.releaseRepo || 'hleiz/iptv-fpk'}/releases/latest`;\n"
+    "                        const relUrl = `https://github.com/${result.releaseRepo || 'hleiz1/iptv-fpk'}/releases/latest`;\n"
     "                        updateInfo.innerHTML = `发现新版本 <strong>v${result.latestVersion}</strong>！` +\n"
     "                            `<div style=\"margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;\">` +\n"
     "                            `<button class=\"btn btn-sm btn-primary\" onclick=\"applyUpdate('${result.latestVersion}')\" id=\"applyUpdateBtn\">⬆️ 一键更新</button>` +\n"

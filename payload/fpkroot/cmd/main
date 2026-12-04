@@ -25,8 +25,8 @@ PIDFILE="/tmp/fnos_iptv.pid"
 # 该前缀需回传给后端（app.js 据此剥离路由前缀），否则后台「访问入口已变更」自动跳转与重启探活会 404。
 export FNPOS_BASE="/cgi/ThirdParty/${APP_ID}/index.cgi"
 
-# 一键自更新的 GitHub Release 仓库（可在系统环境变量覆盖，默认 hleiz/iptv-fpk）
-export FNPOS_UPDATE_REPO="${FNPOS_UPDATE_REPO:-hleiz/iptv-fpk}"
+# 一键自更新的 GitHub Release 仓库（可在系统环境变量覆盖，默认 hleiz1/iptv-fpk）
+export FNPOS_UPDATE_REPO="${FNPOS_UPDATE_REPO:-hleiz1/iptv-fpk}"
 
 # cmd 目录的绝对路径：后端 restart/apply-update 需要定位 cmd/main 与 cmd/apply-update.sh。
 # fnOS 里 cmd/ 在 outer（/var/apps/<id>/cmd），而 app.js 的 cwd 是 inner（@appcenter），二者不同，必须显式注入。

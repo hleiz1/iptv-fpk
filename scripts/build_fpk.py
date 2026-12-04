@@ -25,7 +25,7 @@ import tarfile
 APP_ID = "com.hleiz.iptv"
 DISPLAY_NAME = "iPTV 直播源"
 PORT = "1905"
-MAINTAINER = "hleiz"
+MAINTAINER = "hleiz1"
 MAINTAINER_URL = "https://github.com/akiralereal/iptv"
 EXCLUDE_DIRS = {"__pycache__", ".git", ".github"}
 
