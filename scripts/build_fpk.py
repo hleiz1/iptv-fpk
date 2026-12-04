@@ -3,12 +3,15 @@
 """
 把打好补丁的上游源码 + payload 打成一个飞牛 fnOS 原生 .fpk（双层 tar.gz）。
 
-结构：
+⚠️ 这是**备用打包路径**（纯 Python，不依赖 fnpack）。
+   正式流水线用的是官方 `fnpack build`（见 .github/workflows/build-fpk.yml），
+   因为只有官方 fnpack 能生成 fpk 签名（META-INF/）。本脚本产出的包**不含签名**，
+   适用于本机没有 fnpack 时的手动打包/调试。
+
+结构与约束（与 fnpack 保持一致）：
   外层 .fpk  : app.tgz + manifest + ICON*.PNG + config/ + cmd/(0755) + wizard/ + LICENSE
   内层 app.tgz: 应用运行目录（含 runtime/node、runtime/chromium、node_modules、ui/）
-
-关键约束：
-  manifest.checksum = md5(app.tgz)；所有脚本 LF 行尾。
+  manifest.checksum = md5(app.tgz)
 
 用法：
     python3 build_fpk.py --app <已套补丁的应用目录> --payload <payload目录> --out <输出目录>

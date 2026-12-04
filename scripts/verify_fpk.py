@@ -54,16 +54,23 @@ def md5_bytes(b):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("用法: python3 verify_fpk.py <fpk文件>", file=sys.stderr)
+    args = [x for x in sys.argv[1:] if not x.startswith("--")]
+    expect_sign = None
+    for i, x in enumerate(sys.argv):
+        if x == "--expect-sign" and i + 1 < len(sys.argv):
+            expect_sign = sys.argv[i + 1].strip().lower()
+    if not args:
+        print("用法: python3 verify_fpk.py <fpk文件> [--expect-sign true|false]", file=sys.stderr)
         return 2
-    fpk = sys.argv[1]
+    fpk = args[0]
     if not os.path.isfile(fpk):
         print(f"[FAIL] 文件不存在: {fpk}", file=sys.stderr)
         return 1
 
     ok = True
     print(f"=== 校验 {fpk} ===")
+    if expect_sign:
+        print(f"  （期望签名: {expect_sign}）")
 
     with tarfile.open(fpk, "r:gz") as t:
         outer = {m.name: m for m in t.getmembers()}
@@ -75,6 +82,37 @@ def main():
             present = (req in outer) or ((req + "/") in outer)
             print(f"  {'OK  ' if present else 'MISS'} {req}")
             ok = ok and present
+
+        # 1b) 签名块（fnpack 签名产物）
+        print("--- 1b) 签名 (META-INF) ---")
+        sig_files = ["META-INF/checksums.json", "META-INF/signature.json", "META-INF/developer.crt"]
+        present_sig = [n for n in sig_files if n in outer]
+        signed = len(present_sig) == 3
+        for n in sig_files:
+            print(f"  {'OK  ' if n in outer else 'MISS'} {n}")
+        if signed:
+            print("  包已签名 ✅")
+            # 校验 signature.json 结构
+            try:
+                import json as _json
+                sj = _json.loads(t.extractfile("META-INF/signature.json").read().decode("utf-8"))
+                for k in ("version", "algorithm", "certificate_sha256", "signature"):
+                    has = k in sj
+                    print(f"    {'OK  ' if has else 'MISS'} signature.json.{k}")
+                    ok = ok and has
+                alg_ok = str(sj.get("algorithm", "")).upper().startswith("RSA")
+                print(f"    {'OK  ' if alg_ok else 'FAIL'} algorithm={sj.get('algorithm')}")
+                ok = ok and alg_ok
+            except Exception as e:
+                print(f"    [FAIL] signature.json 解析失败: {e}")
+                ok = False
+        else:
+            print("  包未签名（未签名包手动安装会提示签名风险）")
+        if expect_sign == "true" and not signed:
+            print("  [FAIL] 期望已签名，但缺少 META-INF 签名块")
+            ok = False
+        if expect_sign == "false" and signed:
+            print("  [WARN] 期望未签名，实际已签名（不视为失败）")
 
         # 2) cmd 脚本齐全 + 可执行
         print("--- 2) cmd 脚本与权限 ---")

@@ -35,6 +35,64 @@
 
 ---
 
+## 应用签名（推荐配置）
+
+飞牛从 **v1.2.1202** 起会在手动安装时**检查 fpk 签名**，未签名的包会提示「签名风险」需勾选确认。
+本流水线支持用**飞牛开发者证书**自动签名（可用官方 `fnpack` 的 `cert`/`build --key --cert`）。
+
+### 前置：拿到开发者证书
+
+在 [飞牛应用开放平台](https://developer.fnnas.com/) 注册开发者账号并申请证书，会得到两个文件：
+
+- `developer.key` —— **私钥**
+- `developer.crt` —— 证书
+
+> 官方文档：[应用签名](https://developer.fnnas.com/docs/quick-started/app-signing/)、[fnpack](https://developer.fnnas.com/docs/cli/fnpack/)
+>
+> 若本机已用 `fnpack cert import` 导入过，证书通常在：
+> - Windows：`%APPDATA%\fnpack\certificates\`
+> - Linux/macOS：`~/.config/fnpack/certificates/` 或 `~/.fnpack/`
+>
+> 用 `fnpack cert status` 可查看当前已导入证书的主体信息。
+
+### 配置到 GitHub Secrets
+
+**⚠️ 私钥绝对不能提交到代码仓库**（尤其仓库设为 Public 后）。只放 Secrets：
+
+仓库 → **Settings → Secrets and variables → Actions → New repository secret**
+
+| Secret 名称 | 值 |
+|---|---|
+| `FNOS_DEV_KEY` | `developer.key` 的**完整内容**（含 `-----BEGIN PRIVATE KEY-----` 和结尾行） |
+| `FNOS_DEV_CERT` | `developer.crt` 的**完整内容** |
+
+配置后 workflow 会自动：
+
+1. 下载官方 `fnpack`（版本由 `FNPACK_VERSION` 控制，默认 1.3.4）
+2. 把两个 Secret 写回临时文件（`tr -d '\r'` 去掉 CRLF，`chmod 600`）
+3. `fnpack cert import` 校验后，`fnpack build --key --cert` 签名打包
+4. 校验 `META-INF/{checksums.json, signature.json, developer.crt}` 齐全
+
+**未配置 Secrets 也不会失败** —— 会自动降级为 `fnpack build --nosign`，只是发出去的包未签名。
+
+### 签名到底改了什么
+
+签名不改变 `app.tgz`，只是在外层 fpk 增加一个目录：
+
+```
+META-INF/
+├── checksums.json   # 每个文件的 sha256 清单
+├── signature.json   # {"version":1,"algorithm":"RSA-SHA256","certificate_sha256":"...","signature":"<base64>"}
+└── developer.crt    # 开发者证书
+```
+
+> 正因为签名只能用官方 `fnpack build`，本流水线已从自研 tar 打包切换为 **fnpack 打包**。
+> 副作用要当心：fnpack 会忠实复制源文件权限位，所以 `scripts/assemble_project.py` 会先把
+> `cmd/` 与 `runtime/` 全部归一为 0755，再由 `verify_fpk.py` 在 CI 里把关
+> （`cmd/main`、`node`、`chrome` 丢可执行位会导致应用装完起不来）。
+
+---
+
 ## 一键更新是怎么工作的
 
 ```
