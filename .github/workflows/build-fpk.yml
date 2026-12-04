@@ -198,7 +198,16 @@ jobs:
             fnpack build --directory project --nosign
           fi
           VER="${{ steps.ver.outputs.version }}"
-          OUT=$(ls project/*.fpk)
+          # 注意：fnpack 把 .fpk 输出到**当前工作目录**（仓库根），不是 --directory 指定的 project/。
+          # 曾经写成 ls project/*.fpk，报 "cannot access" 后 ls 返回 2，set -e 直接终止
+          # （误以为是 fnpack 失败，实际打包和签名都已成功）。
+          OUT=$(find . -maxdepth 2 -name '*.fpk' -type f -not -path './dist/*' | head -1)
+          if [ -z "$OUT" ]; then
+            echo "::error::fnpack 未产出 fpk，诊断信息如下"
+            ls -la
+            ls -la project 2>/dev/null || true
+            exit 1
+          fi
           echo "fnpack 产出: $OUT"
           mv "$OUT" "dist/${APP_ID}-${VER#v}.fpk"
           ls -lh dist/
@@ -208,8 +217,16 @@ jobs:
         if: steps.ver.outputs.skip == 'false'
         run: |
           set -euo pipefail
-          FPK=$(ls dist/*.fpk | head -1)
+          # 用 find 而不是 ls：ls 在没有匹配时返回 2，配合 set -e 会把「没产物」
+          # 伪装成一个看不懂的管道错误（踩过）。
+          FPK=$(find dist -maxdepth 1 -name '*.fpk' -type f | head -1)
+          if [ -z "$FPK" ]; then
+            echo "::error::dist/ 下没有 fpk 产物"
+            ls -la dist/ || true
+            exit 1
+          fi
           echo "校验: $FPK"
+          ls -lh "$FPK"
           python3 scripts/verify_fpk.py "$FPK" --expect-sign "${{ steps.sign.outputs.signing }}"
 
       # ---------- 11. 发布 Release ----------
@@ -220,7 +237,11 @@ jobs:
         run: |
           set -euo pipefail
           VER="${{ steps.ver.outputs.version }}"
-          FPK=$(ls dist/*.fpk | head -1)
+          FPK=$(find dist -maxdepth 1 -name '*.fpk' -type f | head -1)
+          if [ -z "$FPK" ]; then
+            echo "::error::dist/ 下没有 fpk 产物，无法发布"
+            exit 1
+          fi
           NAME=$(basename "$FPK")
           SIZE=$(du -h "$FPK" | cut -f1)
           SIGNED="${{ steps.sign.outputs.signing }}"
