@@ -1,6 +1,7 @@
 # 构建中间产物
 dist/
 upstream/
+project/
 app/
 *.tar.gz
 *.tgz
@@ -14,5 +15,14 @@ Thumbs.db
 __pycache__/
 *.pyc
 
-# manifest 是构建产物（build_fpk.py 每次生成）
+# manifest 是构建产物（assemble_project.py / build_fpk.py 每次生成）
 payload/fpkroot/manifest
+
+# ============================================================
+# 🔴 开发者签名私钥：绝对禁止入库（仓库若为 Public 等于公开私钥）
+# 只放在 GitHub Secrets：FNOS_DEV_KEY / FNOS_DEV_CERT
+# （fnpack 打包时生成的 META-INF/developer.crt 在产物 fpk 内，不属于源码，不受此影响）
+# ============================================================
+.cert/
+*.key
+developer.*
