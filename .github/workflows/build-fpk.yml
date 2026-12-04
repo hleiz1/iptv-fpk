@@ -104,10 +104,14 @@ jobs:
           if [ "${FORCE:-false}" = "true" ]; then
             echo "force=true，强制重建"
             echo "skip=false" >> "$GITHUB_OUTPUT"
-          elif gh release view "$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $VER 已存在，跳过"
+          elif gh release view "$VER" --repo "$GITHUB_REPOSITORY" --json assets \
+                 --jq '.assets[].name' 2>/dev/null | grep -q '\.fpk$'; then
+            # 必须「Release 存在且真的带 .fpk 附件」才算已构建。
+            # 只看 Release 是否存在会在「Release 建了但包没传上去 / 附件被手动删除」时误跳过。
+            echo "Release $VER 已存在且带 .fpk 附件，跳过"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
+            echo "Release $VER 不存在或缺少 .fpk 附件，将重新构建"
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -293,10 +297,12 @@ jobs:
           {
             echo "### 构建结果"
             if [ "${{ steps.ver.outputs.skip }}" = "true" ]; then
-              echo "- 版本 \`${{ steps.ver.outputs.version }}\` 的 Release 已存在，本次跳过。"
+              echo "- 版本 \`${{ steps.ver.outputs.version }}\` 的 **Release 已存在且带 .fpk 附件**，本次跳过。"
+              echo "- 如需强制重建：Actions → Run workflow 勾选 \`force\`。"
             else
               echo "- 上游版本：\`${{ steps.ver.outputs.version }}\`"
+              echo "- 签名：\`${{ steps.sign.outputs.signing }}\`"
               echo "- 产物：\`dist/*.fpk\`"
-              echo "- 若失败，多半是**上游改动导致补丁锚点失效** —— 需要更新 \`scripts/fnos_patch.py\`。"
+              echo "- 若失败，常见原因是**上游改动导致补丁锚点失效**，需更新 \`scripts/fnos_patch.py\`。"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
