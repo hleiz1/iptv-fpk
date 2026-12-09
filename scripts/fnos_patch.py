@@ -198,40 +198,60 @@ async function applyFnosUpdate(targetVersion) {
     if (exact) asset = exact
   }
 
-  // 下载 .fpk 到数据目录（多镜像）
+  // 下载 .fpk 到数据目录。
+  // 国内直连 github.com/releases 基本拿不到，必须走镜像；而镜像域名本身也会 DNS 抖动
+  // （实测 NAS 上 gh-proxy.com 报 getaddrinfo EAI_AGAIN），所以：
+  // 1) 镜像池要够多（单个域名挂掉不至于全盘失败）
+  // 2) 每个镜像重试 2 次（EAI_AGAIN / 超时属临时故障）
+  // 3) 单次超时放到 10 分钟（250MB+ 经镜像下载可能很慢）
+  // 4) 下完校验字节数，避免把半截文件当成成功去重装
   const updateDir = dataPath('_update')
   mkdirSync(updateDir, { recursive: true })
   const dest = `${updateDir}/${asset.name}`
   const rawUrl = asset.browser_download_url
   const dlMirrors = [
-    u => u,
-    u => u.replace('https://github.com/', 'https://ghfast.top/https://github.com/'),
-    u => u.replace('https://github.com/', 'https://gh-proxy.com/https://github.com/'),
+    ['直连', u => u],
+    ['ghfast.top', u => u.replace('https://github.com/', 'https://ghfast.top/https://github.com/')],
+    ['gh-proxy.com', u => u.replace('https://github.com/', 'https://gh-proxy.com/https://github.com/')],
+    ['ghproxy.net', u => u.replace('https://github.com/', 'https://ghproxy.net/https://github.com/')],
+    ['ghproxy.cn', u => u.replace('https://github.com/', 'https://ghproxy.cn/https://github.com/')],
+    ['moeyy', u => u.replace('https://github.com/', 'https://github.moeyy.xyz/https://github.com/')],
+    ['gh-proxy.top', u => u.replace('https://github.com/', 'https://gh-proxy.top/https://github.com/')],
   ]
   let downloaded = false
-  let dlErr = null
-  for (const transform of dlMirrors) {
+  const dlErrors = []
+  for (const [label, transform] of dlMirrors) {
+    if (downloaded) break
     const url = transform(rawUrl)
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 300000)
-    try {
-      printBlue(`下载新版安装包: ${asset.name} (${Math.round((asset.size || 0) / 1048576)}MB) <- ${new URL(url).host}`)
-      const resp = await fetch(url, {
-        headers: { 'User-Agent': 'iptv-fpk-updater' },
-        signal: controller.signal
-      })
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-      await pipeline(Readable.fromWeb(resp.body), createWriteStream(dest))
-      downloaded = true
-      break
-    } catch (e) {
-      dlErr = e
-      printYellow(`下载镜像 ${new URL(url).host} 失败: ${e.message}`)
-    } finally {
-      clearTimeout(timer)
+    for (let attempt = 1; attempt <= 2 && !downloaded; attempt++) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 600000) // 10 分钟/次
+      try {
+        printBlue(`下载 ${asset.name} (${Math.round((asset.size || 0) / 1048576)}MB) <- ${label}${attempt > 1 ? ` 第${attempt}次` : ''}`)
+        const resp = await fetch(url, {
+          headers: { 'User-Agent': 'iptv-fpk-updater' },
+          signal: controller.signal
+        })
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+        await pipeline(Readable.fromWeb(resp.body), createWriteStream(dest))
+        // 校验大小：半截文件重装会失败且难排查
+        const gotSize = statSync(dest).size
+        if (asset.size && gotSize !== asset.size) {
+          throw new Error(`大小不符(${gotSize} != ${asset.size})`)
+        }
+        downloaded = true
+        printGreen(`下载完成: ${label} (${Math.round(gotSize / 1048576)}MB)`)
+      } catch (e) {
+        dlErrors.push(`${label}#${attempt}: ${e.message}`)
+        printYellow(`镜像 ${label} 第${attempt}次失败: ${e.message}`)
+      } finally {
+        clearTimeout(timer)
+      }
     }
   }
-  if (!downloaded) throw dlErr || new Error('所有下载镜像均失败')
+  if (!downloaded) {
+    throw new Error(`所有下载镜像均失败，请在 Release 页面手动下载 .fpk 后用应用中心安装。尝试记录：${dlErrors.slice(-8).join(' | ')}`)
+  }
 
   // 触发后台重装脚本（detached）：先校验脚本存在，避免白下载 300MB
   const applyScript = fnosCmdPath('apply-update.sh')
