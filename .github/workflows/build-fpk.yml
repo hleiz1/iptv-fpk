@@ -70,7 +70,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VER: ${{ inputs.upstream_version }}
-          FORCE: ${{ inputs.force }}
+          # push 触发意味着 payload/ / scripts/ / workflow 有改动 —— 代码变了产物就该重建，
+          # 否则同版本号的 Release 会一直保留旧包，修复永远发不出去。
+          FORCE: ${{ github.event_name == 'push' && 'true' || inputs.force || 'false' }}
         run: |
           set -euo pipefail
           # 版本解析 + 跳过判定统一交给 Python 脚本：

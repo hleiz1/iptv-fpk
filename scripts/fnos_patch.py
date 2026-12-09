@@ -44,6 +44,14 @@ patch(
     "import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'",
 )
 
+# ---------- app.js: 1b. 额外引入 compareVersions（fnOS 下自行比较 Release 版本） ----------
+patch(
+    "app.js: 引入 compareVersions 供 fnOS 版本比较",
+    "app.js",
+    'import { checkForUpdate } from "./utils/updateCheck.js";',
+    'import { checkForUpdate, compareVersions } from "./utils/updateCheck.js";',
+)
+
 # ---------- app.js: 2. fnOS 工具函数 + 子路径剥离 ----------
 FNOS_HELPERS = '''/**
  * fnOS 子路径兼容：第三方应用被托管在 /cgi/ThirdParty/<app>/index.cgi/ 下。
@@ -93,6 +101,47 @@ function fnosCmdPath(name) {
 /** 是否运行在飞牛 fpk 环境（供 check-update / apply-update 统一判据） */
 function isFnosDeploy() {
   return !!(process.env.FNPOS_CMD_DIR || process.env.FNPOS_BASE) || existsSync(fnosCmdPath('main'))
+}
+
+/**
+ * 查**本仓库**最新 Release 的版本号。
+ *
+ * 为什么 fnOS 下要查自己的 Release 而不是上游 package.json：
+ * - 飞牛上能「一键更新」的对象是我们打的 fpk，上游源码是拿不到的；
+ * - 上游 checkForUpdate 读 raw.githubusercontent.com，每镜像 5s 超时，国内常不可达，
+ *   全部超时后直接抛 "The operation was aborted."，后台就显示「检查失败」。
+ * 不抛异常，返回 { ok, version, error } 由调用方决定是否回退。
+ */
+async function fetchOwnLatestVersion(repo) {
+  const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`
+  const mirrors = [
+    u => u,
+    u => u.replace('https://api.github.com/', 'https://ghfast.top/https://api.github.com/'),
+    u => u.replace('https://api.github.com/', 'https://gh-proxy.com/https://api.github.com/'),
+  ]
+  let lastErr = '所有镜像均失败'
+  for (const transform of mirrors) {
+    const url = transform(apiUrl)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10000) // 10s，比上游 5s 宽松
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'iptv-fpk-update-checker', 'Accept': 'application/vnd.github+json' },
+        signal: controller.signal
+      })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const data = await resp.json()
+      const tag = String(data?.tag_name || '').trim()
+      if (!tag) throw new Error('Release 响应缺少 tag_name')
+      return { ok: true, version: tag.replace(/^v/i, '') }
+    } catch (e) {
+      lastErr = e.message
+      printYellow(`Release API ${(() => { try { return new URL(url).host } catch { return url } })()} 失败: ${e.message}`)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return { ok: false, error: lastErr }
 }
 
 /**
@@ -268,6 +317,54 @@ patch(
     "      }, 2000)",
 )
 
+# ---------- app.js: 4b. check-update 在 fnOS 下以本仓库 Release 为准 ----------
+patch(
+    "app.js: check-update 在 fnOS 下改用本仓库 Release 判版本",
+    "app.js",
+    "        const { latestVersion, hasUpdate } = await checkForUpdate(currentVersion, {\n"
+    "          rawUrl: 'https://raw.githubusercontent.com/akiralereal/iptv/main/package.json',\n"
+    "          mirrors: GITHUB_RAW_MIRRORS,\n"
+    "          fetchImpl: fetch,\n"
+    "          // 单个镜像失败属正常回退（会自动尝试下一个），用黄色警告；全部失败才在下方标红\n"
+    "          onMirrorError: (url, e) => printYellow(`镜像 ${url} 失败，尝试下一个: ${e.message}`),\n"
+    "          onStaleMirror: (url, version) => printYellow(`镜像 ${url} 返回旧版本 ${version}（缓存未过期），尝试下一个`),\n"
+    "        })",
+    "        // fnOS 部署：以**本仓库最新 Release** 为准 —— 能一键更新的对象是我们打的 fpk，\n"
+    "        // 上游源码拿不到。顺带绕开 raw.githubusercontent.com：国内常不可达，上游\n"
+    "        // 每镜像只等 5s，全超时会抛 \"The operation was aborted.\"，后台就显示「检查失败」。\n"
+    "        const isFnosPkg = isFnosDeploy()\n"
+    "        const releaseRepo = process.env.FNPOS_UPDATE_REPO || 'hleiz1/iptv-fpk'\n"
+    "        let latestVersion\n"
+    "        let hasUpdate\n"
+    "        const runUpstreamCheck = async () => checkForUpdate(currentVersion, {\n"
+    "          rawUrl: 'https://raw.githubusercontent.com/akiralereal/iptv/main/package.json',\n"
+    "          mirrors: GITHUB_RAW_MIRRORS,\n"
+    "          fetchImpl: fetch,\n"
+    "          // 单个镜像失败属正常回退（会自动尝试下一个），用黄色警告；全部失败才在下方标红\n"
+    "          onMirrorError: (url, e) => printYellow(`镜像 ${url} 失败，尝试下一个: ${e.message}`),\n"
+    "          onStaleMirror: (url, version) => printYellow(`镜像 ${url} 返回旧版本 ${version}（缓存未过期），尝试下一个`),\n"
+    "        })\n"
+    "\n"
+    "        if (isFnosPkg) {\n"
+    "          const own = await fetchOwnLatestVersion(releaseRepo)\n"
+    "          if (own.ok) {\n"
+    "            latestVersion = own.version\n"
+    "            hasUpdate = compareVersions(own.version, currentVersion) > 0\n"
+    "            printBlue(`[fnOS] 本仓库最新 fpk: ${own.version}（当前 ${currentVersion}）`)\n"
+    "          } else {\n"
+    "            // 本仓库 Release 查不到时才回退上游（可能同样失败，但多一条路）\n"
+    "            printYellow(`[fnOS] 查询本仓库 Release 失败: ${own.error}，回退上游版本检查`)\n"
+    "            const up = await runUpstreamCheck()\n"
+    "            latestVersion = up.latestVersion\n"
+    "            hasUpdate = up.hasUpdate\n"
+    "          }\n"
+    "        } else {\n"
+    "          const up = await runUpstreamCheck()\n"
+    "          latestVersion = up.latestVersion\n"
+    "          hasUpdate = up.hasUpdate\n"
+    "        }",
+)
+
 # ---------- app.js: 5. check-update 告知部署类型 ----------
 patch(
     "app.js: /api/check-update 返回 deployType/releaseRepo",
@@ -276,8 +373,6 @@ patch(
     "        res.end(JSON.stringify({ success: true, currentVersion, latestVersion, hasUpdate }))\n"
     "        printGreen(`当前版本: ${currentVersion}, 最新版本: ${latestVersion}${hasUpdate ? ' (有更新)' : ' (已是最新)'}`)",
     "        // fnOS 原生 fpk 特有：告知前端走一键更新（而非 docker 命令）\n"
-    "        const isFnosPkg = isFnosDeploy()\n"
-    "        const releaseRepo = process.env.FNPOS_UPDATE_REPO || 'hleiz1/iptv-fpk'\n"
     "        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })\n"
     "        res.end(JSON.stringify({ success: true, currentVersion, latestVersion, hasUpdate, deployType: isFnosPkg ? 'fnos' : 'other', releaseRepo }))\n"
     "        printGreen(`当前版本: ${currentVersion}, 最新版本: ${latestVersion}${hasUpdate ? ' (有更新)' : ' (已是最新)'}${isFnosPkg ? ' [fnOS fpk]' : ''}`)",
