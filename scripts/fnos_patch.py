@@ -458,6 +458,23 @@ patch(
     "        })();",
 )
 
+# ---------- admin.html: 1b. inlinePlayerBaseUrl 去尾斜杠（避免根路径拼出 //<pid> 双斜杠） ----------
+patch(
+    "admin.html: inlinePlayerBaseUrl 去尾斜杠（根路径播放 200 文本「当前节目异常」）",
+    "web/admin.html",
+    "        function inlinePlayerBaseUrl() {\n"
+    "            return window.location.origin + window.location.pathname.replace(/\\/[^/]+$/, '');\n"
+    "        }",
+    "        function inlinePlayerBaseUrl() {\n"
+    "            // fnOS 补丁：后台开在根路径（/ 或 /cgi/ThirdParty/<app>/index.cgi/）时 pathname 结尾有 /，\n"
+    "            // 原公式会把尾斜杠保留下来，拼 `${replace}/<id>` 变成 `//<id>` 双斜杠 → 服务端匹配不到\n"
+    "            // 正常路由、回 200 文本「当前节目异常,您可以尝试观看其他精彩节目」→ 页面就显示播放失败。\n"
+    "            // 所有调用点（`${replace}/...`、`${inlinePlayerBaseUrl()}/player`）本来都自带 /，\n"
+    "            // 这里统一去掉尾斜杠即可。\n"
+    "            return (window.location.origin + window.location.pathname.replace(/\\/[^/]+$/, '')).replace(/\\/+$/, '');\n"
+    "        }",
+)
+
 # ---------- admin.html: 2. checkUpdate 走 fpk 分支 ----------
 patch(
     "admin.html: checkUpdate 区分 fpk/docker 更新方式",

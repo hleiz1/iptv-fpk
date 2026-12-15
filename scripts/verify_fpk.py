@@ -42,6 +42,7 @@ PATCH_ANCHORS = {
         "p.endsWith('/index.cgi')",
         "async function applyUpdate",
         "一键更新",
+        "replace(/\\/+$/, '');\n        }",
     ],
     "utils/systemConfigAPI.js": [
         "FNPOS_BASE",
