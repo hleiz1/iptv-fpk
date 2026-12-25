@@ -481,13 +481,11 @@ patch(
     "web/admin.html",
     "                updateInfo.style.display = 'block';\n"
     "                if (result.hasUpdate) {\n"
-    "                    versionEl.textContent = `v${result.currentVersion}`;\n"
     "                    updateInfo.style.color = '#fa8c16';\n"
     "                    updateInfo.innerHTML = `发现新版本 <strong>v${result.latestVersion}</strong>！请在宿主机执行 <code style=\"background:var(--ui-surface-soft);padding:2px 6px;border-radius:3px;\">docker compose pull && docker compose up -d</code> 更新`;\n"
     "                } else {",
     "                updateInfo.style.display = 'block';\n"
     "                if (result.hasUpdate) {\n"
-    "                    versionEl.textContent = `v${result.currentVersion}`;\n"
     "                    updateInfo.style.color = '#fa8c16';\n"
     "                    if (result.deployType === 'fnos') {\n"
     "                        // 飞牛 fpk：从配置的 GitHub Release 下载新版安装包并自动重装\n"
