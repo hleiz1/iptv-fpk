@@ -176,6 +176,68 @@ def fetch_chrome(dest, chrome_ver):
         raise SystemExit("chrome extraction failed")
 
 
+def _rm(p):
+    """删除文件或目录（存在才删）。"""
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p, ignore_errors=True)
+    elif os.path.exists(p) or os.path.islink(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def prune_runtime(dest):
+    """裁掉运行时里用不到的文档/头文件/多语言包，减小 fpk 体积（不改任何运行时行为）。
+
+    实测（node 22 + chrome 145）：未压缩 617MB -> 469MB；tar.gz 263MB -> 223MB（省约 40MB）：
+    - node/include、node/lib(自带 npm)、node/share、CHANGELOG/README/LICENSE
+      —— 我们只跑 `node app.js`，不用 npm、不编译原生模块，头文件 npm 全用不到
+    - chromium locales 仅留 en-US.pak + zh-CN.pak（其余 218 个 .pak 共约 46MB）
+    - chromium WidevineCdm(DRM 18MB)、chrome_crashpad_handler(崩溃上报 1.9MB)、hyphen-data(断词 1.8MB)
+    说明：locales 缺语言会回退 en-US，所以保留 en-US 是必要的；zh-CN 只是为中文环境稳妥。
+    """
+    probes = []
+    for rel in (
+        "node/include", "node/lib", "node/share",
+        "node/CHANGELOG.md", "node/README.md", "node/LICENSE",
+    ):
+        probes.append((rel, os.path.join(dest, "runtime", rel)))
+
+    chrome_bases = glob.glob(os.path.join(dest, "runtime/chromium/chrome/linux-*"))
+    for base in chrome_bases:
+        for rel in ("WidevineCdm", "chrome_crashpad_handler", "hyphen-data"):
+            probes.append((os.path.join("chromium", os.path.basename(base), rel),
+                           os.path.join(base, "chrome-linux64", rel)))
+
+    removed, skipped = [], []
+    for label, path in probes:
+        if os.path.exists(path):
+            _rm(path)
+            removed.append(label)
+        else:
+            skipped.append(label)
+
+    # locales：只留 en-US.pak / zh-CN.pak
+    keep = {"en-US.pak", "zh-CN.pak"}
+    dropped = 0
+    for base in chrome_bases:
+        ldir = os.path.join(base, "chrome-linux64", "locales")
+        if not os.path.isdir(ldir):
+            continue
+        for name in os.listdir(ldir):
+            if name in keep:
+                continue
+            try:
+                os.remove(os.path.join(ldir, name))
+                dropped += 1
+            except OSError:
+                pass
+
+    print(f"  prune: 删除 {len(removed)} 项 + {dropped} 个 locales 语言包"
+          f"{'（已裁过，跳过 ' + str(len(skipped)) + ' 项）' if skipped else ''}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dest", required=True, help="应用根目录（runtime/ 会建在其下）")
@@ -195,6 +257,7 @@ def main():
     print(f"=== fetch runtime -> {dest} (node {major}.x, chrome {chrome_ver}) ===", flush=True)
     fetch_node(dest, major)
     fetch_chrome(dest, chrome_ver)
+    prune_runtime(dest)
     print("ALL DONE", flush=True)
 
 
