@@ -38,7 +38,7 @@ patch(
     "import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'",
     'import http from "node:http"\n'
     'import { spawn } from "node:child_process"\n'
-    'import { Readable } from "node:stream"\n'
+    'import { Readable, Transform } from "node:stream"\n'
     'import { pipeline } from "node:stream/promises"\n'
     'import { createWriteStream } from "node:fs"\n'
     "import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'",
@@ -199,33 +199,68 @@ async function applyFnosUpdate(targetVersion) {
   }
 
   // 下载 .fpk 到数据目录。
-  // 国内直连 github.com/releases 基本拿不到，必须走镜像；而镜像域名本身也会 DNS 抖动
-  // （实测 NAS 上 gh-proxy.com 报 getaddrinfo EAI_AGAIN），所以：
+  // 国内直连 github.com/releases 基本拿不到，必须走镜像；镜像域名本身也会 DNS 抖动，所以：
   // 1) 镜像池要够多（单个域名挂掉不至于全盘失败）
   // 2) 每个镜像重试 2 次（EAI_AGAIN / 超时属临时故障）
-  // 3) 单次超时放到 10 分钟（250MB+ 经镜像下载可能很慢）
+  // 3) 单次超时 10 分钟 + 传输停滞 60 秒判死 + 整体 25 分钟截止（250MB+ 可能很慢）
   // 4) 下完校验字节数，避免把半截文件当成成功去重装
+  // 5) 环境变量 FNPOS_UPDATE_MIRRORS（逗号分隔前缀）可追加自定义镜像，优先尝试
+  // 6) 数据目录里已有同名等大文件就直接用，省得重复下
   const updateDir = dataPath('_update')
   mkdirSync(updateDir, { recursive: true })
   const dest = `${updateDir}/${asset.name}`
   const rawUrl = asset.browser_download_url
-  const dlMirrors = [
-    ['直连', u => u],
-    ['ghfast.top', u => u.replace('https://github.com/', 'https://ghfast.top/https://github.com/')],
-    ['gh-proxy.com', u => u.replace('https://github.com/', 'https://gh-proxy.com/https://github.com/')],
-    ['ghproxy.net', u => u.replace('https://github.com/', 'https://ghproxy.net/https://github.com/')],
-    ['ghproxy.cn', u => u.replace('https://github.com/', 'https://ghproxy.cn/https://github.com/')],
-    ['moeyy', u => u.replace('https://github.com/', 'https://github.moeyy.xyz/https://github.com/')],
-    ['gh-proxy.top', u => u.replace('https://github.com/', 'https://gh-proxy.top/https://github.com/')],
+
+  // 关键修正：本文件用的 fetch 是 node-fetch v3，resp.body 本身就是 Node 流（PassThrough），
+  // pipeline 直接吃；只有 web ReadableStream（原生 fetch/undici，带 getReader）才要 Readable.fromWeb。
+  // 此前一律 Readable.fromWeb(resp.body) ⇒ 能连上的镜像也当场失败：
+  //   The "readableStream" argument must be an instance of ReadableStream. Received an instance of PassThrough
+  const toNodeStream = (body) => (body && typeof body.getReader === 'function') ? Readable.fromWeb(body) : body
+
+  const mirrorHosts = [
+    ['ghproxy.net', 'https://ghproxy.net/'],
+    ['ghproxy.cn', 'https://ghproxy.cn/'],
+    ['ghfast.top', 'https://ghfast.top/'],
+    ['gh-proxy.com', 'https://gh-proxy.com/'],
+    ['moeyy', 'https://github.moeyy.xyz/'],
+    ['gh-proxy.top', 'https://gh-proxy.top/'],
+    ['ghproxy.cc', 'https://ghproxy.cc/'],
+    ['ghps.cc', 'https://ghps.cc/'],
+    ['hub.gitmirror', 'https://hub.gitmirror.com/'],
+    ['gh.llkk.cc', 'https://gh.llkk.cc/'],
+    ['ghproxy.cfd', 'https://ghproxy.cfd/'],
   ]
+  for (const rawPrefix of String(process.env.FNPOS_UPDATE_MIRRORS || '').split(',')) {
+    const prefix = rawPrefix.trim()
+    if (!/^https?:\\/\\//.test(prefix)) continue
+    let label = prefix
+    try { label = new URL(prefix).host } catch {}
+    mirrorHosts.unshift([label, prefix.endsWith('/') ? prefix : prefix + '/'])
+  }
+  const dlMirrors = [['直连', rawUrl]]
+  for (const [label, prefix] of mirrorHosts) {
+    dlMirrors.push([label, rawUrl.replace('https://github.com/', prefix + 'https://github.com/')])
+  }
+
+  const deadline = Date.now() + 25 * 60 * 1000
   let downloaded = false
   const dlErrors = []
-  for (const [label, transform] of dlMirrors) {
+
+  if (existsSync(dest) && asset.size && statSync(dest).size === Number(asset.size)) {
+    printBlue(`发现已下载完整的安装包，跳过下载: ${asset.name}`)
+    downloaded = true
+  }
+
+  for (const [label, url] of dlMirrors) {
     if (downloaded) break
-    const url = transform(rawUrl)
+    if (Date.now() > deadline) { dlErrors.push('总时长超限'); break }
     for (let attempt = 1; attempt <= 2 && !downloaded; attempt++) {
+      if (Date.now() > deadline) break
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 600000) // 10 分钟/次
+      const remain = Math.max(1000, Math.min(600000, deadline - Date.now()))
+      const timer = setTimeout(() => controller.abort(), remain) // 单次最长 10 分钟
+      let lastData = Date.now()
+      const stallTimer = setInterval(() => { if (Date.now() - lastData > 60000) controller.abort() }, 5000)
       try {
         printBlue(`下载 ${asset.name} (${Math.round((asset.size || 0) / 1048576)}MB) <- ${label}${attempt > 1 ? ` 第${attempt}次` : ''}`)
         const resp = await fetch(url, {
@@ -233,10 +268,12 @@ async function applyFnosUpdate(targetVersion) {
           signal: controller.signal
         })
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-        await pipeline(Readable.fromWeb(resp.body), createWriteStream(dest))
+        // 收到数据就续命；停滞 60 秒则 abort，别让卡死连接占着整个超时
+        const tap = new Transform({ transform(chunk, _enc, cb) { lastData = Date.now(); cb(null, chunk) } })
+        await pipeline(toNodeStream(resp.body), tap, createWriteStream(dest))
         // 校验大小：半截文件重装会失败且难排查
         const gotSize = statSync(dest).size
-        if (asset.size && gotSize !== asset.size) {
+        if (asset.size && gotSize !== Number(asset.size)) {
           throw new Error(`大小不符(${gotSize} != ${asset.size})`)
         }
         downloaded = true
@@ -246,6 +283,7 @@ async function applyFnosUpdate(targetVersion) {
         printYellow(`镜像 ${label} 第${attempt}次失败: ${e.message}`)
       } finally {
         clearTimeout(timer)
+        clearInterval(stallTimer)
       }
     }
   }
