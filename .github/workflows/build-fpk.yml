@@ -185,7 +185,8 @@ jobs:
           set -euo pipefail
           python3 scripts/assemble_project.py --app upstream --payload payload --out project
           echo "--- 关键权限（必须都是 rwx）---"
-          ls -l project/cmd/main project/cmd/apply-update.sh project/app/runtime/node/bin/node
+          ls -l project/cmd/main project/cmd/apply-update.sh
+          ls -l project/app/runtime/chromium/chrome-headless-shell/linux-*/chrome-headless-shell-linux64/chrome-headless-shell
 
       # ---------- 9. 打包（有证书则签名） ----------
       - name: Build fpk
