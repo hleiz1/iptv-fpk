@@ -123,16 +123,17 @@ jobs:
           fi
           node -e "import('node-fetch').then(()=>console.log('deps OK'))"
 
-      # ---------- 5. 运行时（Node + Chromium），带缓存 ----------
+      # ---------- 5. 运行时（chrome-headless-shell；node 用系统自带的），带缓存 ----------
+      # ⚠️ 缓存 key 带 "hs1"：旧缓存里是「node + 完整 chrome」的布局，换了运行时方案必须换 key，
+      # 否则会恢复出旧目录（多出 120MB node + 完整 chrome，白忙一场）。
       - name: Cache runtime
         if: steps.ver.outputs.skip == 'false'
         id: rt-cache
         uses: actions/cache@v4
         with:
           path: |
-            upstream/runtime/node
             upstream/runtime/chromium
-          key: runtime-node${{ vars.NODE_MAJOR || '22' }}-chrome${{ env.CHROME_VERSION }}
+          key: runtime-hs1-chrome${{ env.CHROME_VERSION }}
 
       - name: Fetch runtime
         if: steps.ver.outputs.skip == 'false'
@@ -141,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/fetch_runtime.py --dest upstream --upstream upstream \
-            --chrome-version "$CHROME_VERSION"
+            --chrome-version "$CHROME_VERSION" --skip-node
 
       # ---------- 6. 官方 fnpack（签名只能用官方工具） ----------
       - name: Install fnpack

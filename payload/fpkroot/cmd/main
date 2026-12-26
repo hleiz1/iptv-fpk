@@ -18,7 +18,21 @@ APP_DIR="$(resolve_appdir)"
 DATA_DIR="${TRIM_PKGVAR:-$APP_DIR/data}/app_data"
 PORT="${TRIM_SERVICE_PORT:-1905}"
 LOG="${TRIM_TEMP_LOGFILE:-/tmp/fnos_iptv.log}"
-NODE_BIN="$APP_DIR/runtime/node/bin/node"
+NODE_BIN=""
+# Node 运行时：本 fpk 不再内置（省 ~42MB 打包体积）。用系统里的 node —— 飞牛上实测是
+# nodejs_v22 应用提供的 /usr/local/bin/node（v22.24.0，软链到 /var/apps/nodejs_v22/target/bin/node）。
+# 查找顺序：环境变量 NODEJS_BIN → PATH 的 node → /usr/local/bin/node → /usr/bin/node；
+# 要求 Node 大版本 >= 22（上游按 node:22 构建）。找不到时 start 会明确报错（不静默）。
+find_node() {
+  local c maj
+  for c in "${NODEJS_BIN:-}" "$(command -v node 2>/dev/null || true)" /usr/local/bin/node /usr/bin/node; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    maj="$("$c" -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0)"
+    if [ "${maj:-0}" -ge 22 ] 2>/dev/null; then NODE_BIN="$c"; return 0; fi
+  done
+  return 1
+}
+find_node || true
 PIDFILE="/tmp/fnos_iptv.pid"
 
 # fnOS 以子路径托管第三方应用：桌面「打开」跳到 /cgi/ThirdParty/<app>/index.cgi/
@@ -37,8 +51,10 @@ export FNPOS_CMD_DIR
 # 持久数据目录（配置/账号/订阅/我的频道/台标/日志均落这里，升级不丢）
 mkdir -p "$DATA_DIR" 2>/dev/null || true
 
-# 定位内置 Chromium（puppeteer 网页抓取模块使用，如纬来体育）
-CHROME_BIN="$(ls "$APP_DIR"/runtime/chromium/chrome/linux-*/chrome-linux64/chrome 2>/dev/null | head -1)"
+# 定位 headless-shell（puppeteer 网页抓取模块用；full chrome 时走旧布局兜底）
+# 上游 browserLauncher 补丁把 headless:true 转成 'shell'，所以可执行文件必须是 headless-shell。
+CHROME_BIN="$(ls "$APP_DIR"/runtime/chromium/chrome-headless-shell/linux-*/chrome-headless-shell-linux64/chrome-headless-shell 2>/dev/null | head -1)"
+[ -z "$CHROME_BIN" ] && CHROME_BIN="$(ls "$APP_DIR"/runtime/chromium/chrome/linux-*/chrome-linux64/chrome 2>/dev/null | head -1)"
 if [ -n "$CHROME_BIN" ] && [ -x "$CHROME_BIN" ]; then
   export PUPPETEER_EXECUTABLE_PATH="$CHROME_BIN"
 fi
@@ -53,7 +69,10 @@ is_running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/d
 start() {
   if is_running; then return 0; fi
   rm -f "$PIDFILE"
-  if [ ! -x "$NODE_BIN" ]; then echo "FATAL: 内置 node 不存在 $NODE_BIN" >&2; return 1; fi
+  if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+    echo "FATAL: 找不到 Node 22+（请在飞牛应用中心安装 nodejs_v22，或用环境变量 NODEJS_BIN 指定 node 路径）" >&2
+    return 1
+  fi
   if [ ! -f "$APP_DIR/app.js" ]; then echo "FATAL: app.js 不存在 $APP_DIR" >&2; return 1; fi
   cd "$APP_DIR" || return 1
   # setsid + nohup + disown：避免 fnOS 父 shell 退出 / cgroup 清理时连带 SIGHUP 杀掉服务

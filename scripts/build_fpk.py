@@ -139,12 +139,14 @@ def main():
             return 1
 
     # 前置校验：运行时必须存在（避免打出跑不起来的包）
-    for must in ("runtime/node/bin/node",):
-        if not os.path.exists(os.path.join(app, must)):
-            print(f"[FAIL] 应用目录缺少 {must}，请先运行 fetch_runtime.py", file=sys.stderr)
-            return 1
-    if not glob.glob(os.path.join(app, "runtime/chromium/chrome/linux-*/chrome-linux64/chrome")):
-        print("[FAIL] 应用目录缺少内置 Chromium，请先运行 fetch_runtime.py", file=sys.stderr)
+    # 注意：node 现在不打包（用系统 node，见 cmd/main）；只要求浏览器在。
+    # 浏览器优先 chrome-headless-shell（fetch_runtime 默认），旧布局（完整 chrome）兜底。
+    has_chrome = any(glob.glob(os.path.join(app, pat)) for pat in (
+        "runtime/chromium/chrome-headless-shell/linux-*/chrome-headless-shell-linux64/chrome-headless-shell",
+        "runtime/chromium/chrome/linux-*/chrome-linux64/chrome",
+    ))
+    if not has_chrome:
+        print("[FAIL] 应用目录缺少内置浏览器（chrome-headless-shell），请先运行 fetch_runtime.py", file=sys.stderr)
         return 1
     if not os.path.isdir(os.path.join(app, "node_modules")):
         print("[FAIL] 应用目录缺少 node_modules，请先 npm ci", file=sys.stderr)

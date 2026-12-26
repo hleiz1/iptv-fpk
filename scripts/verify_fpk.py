@@ -47,6 +47,9 @@ PATCH_ANCHORS = {
     "utils/systemConfigAPI.js": [
         "FNPOS_BASE",
     ],
+    "utils/browserLauncher.js": [
+        "headless === true ? 'shell' : headless",
+    ],
 }
 
 
@@ -175,18 +178,29 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(app_tgz_bytes), mode="r:gz") as t:
         members = {m.name: m for m in t.getmembers()}
 
+        # node：现在不打包（用系统 node，cmd/main 会查找并校验版本）——这里只报告，
+        # 有内置 node 也行（向后兼容），没有不算失败。
         node_m = members.get("runtime/node/bin/node")
-        print(f"  {'OK  ' if node_m else 'MISS'} runtime/node/bin/node")
-        ok = ok and bool(node_m) and bool(node_m.mode & 0o111)
+        print(f"  {'OK  ' if node_m else '--  '} runtime/node/bin/node (可选，默认用系统 node)")
 
-        chromes = [n for n in members if n.startswith("runtime/chromium/chrome/") and n.endswith("chrome-linux64/chrome")]
-        if chromes:
-            cm = members[chromes[0]]
-            print(f"  OK   {chromes[0]} mode={oct(cm.mode & 0o777)}")
+        # 浏览器：必须存在；优先 chrome-headless-shell（headless 抓取专用）
+        hs = [n for n in members
+              if n.startswith("runtime/chromium/chrome-headless-shell/")
+              and n.endswith("chrome-headless-shell-linux64/chrome-headless-shell")]
+        if hs:
+            cm = members[hs[0]]
+            print(f"  OK   {hs[0]} mode={oct(cm.mode & 0o777)}")
             ok = ok and bool(cm.mode & 0o111)
         else:
-            print("  MISS runtime/chromium/.../chrome")
-            ok = False
+            chromes = [n for n in members
+                       if n.startswith("runtime/chromium/chrome/") and n.endswith("chrome-linux64/chrome")]
+            if chromes:
+                cm = members[chromes[0]]
+                print(f"  OK   {chromes[0]} mode={oct(cm.mode & 0o777)}")
+                ok = ok and bool(cm.mode & 0o111)
+            else:
+                print("  MISS runtime/chromium/.../chrome-headless-shell（或 chrome）")
+                ok = False
 
         print(f"  {'OK  ' if 'app.js' in members else 'MISS'} app.js")
 

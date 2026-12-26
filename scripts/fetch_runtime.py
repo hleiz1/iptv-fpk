@@ -4,13 +4,19 @@
 下载并解压 fpk 内置运行时：Linux Node + Chrome-for-Testing。
 
 产物布局（build_fpk.py 依赖此布局）：
-    <dest>/runtime/node/bin/node
-    <dest>/runtime/chromium/chrome/linux-<ver>/chrome-linux64/chrome
+    <dest>/runtime/node/bin/node                                              （--skip-node 时无此目录）
+    <dest>/runtime/chromium/chrome-headless-shell/linux-<ver>/chrome-headless-shell-linux64/chrome-headless-shell
+      —— 用 chrome-headless-shell（无头抓取专用，zip 112MB vs 完整 chrome 167MB）
+
+说明：
+- 飞牛上跑的应用默认**不带 node**（--skip-node）：用系统里的 node —— 实测是用户装的
+  `nodejs_v22` 应用（/usr/local/bin/node，v22.24.0），cmd/main 会做存在性与版本检查。
+- 浏览器必须是 headless-shell：`utils/browserLauncher.js` 的补丁把 headless:true 转成 'shell'。
 
 幂等：目标已存在则跳过（CI 缓存友好）。
 
 用法：
-    python3 fetch_runtime.py --dest <app目录> [--node-major 22] [--chrome-version 145.0.7632.67]
+    python3 fetch_runtime.py --dest <app目录> [--node-major 22] [--chrome-version 145.0.7632.67] [--skip-node]
 
 环境变量：
     NODE_MAJOR      覆盖 Node 大版本（默认从上游 Dockerfile 的 FROM node:XX 推断）
@@ -133,25 +139,30 @@ def fetch_node(dest, major):
         raise SystemExit("node extraction failed")
 
 
+HS_DIR = "chrome-headless-shell-linux64"  # zip 顶层目录名
+
+
 def fetch_chrome(dest, chrome_ver):
+    """下载 chrome-headless-shell（无头抓取专用；比完整 chrome 小 ~55MB zip）。"""
     chrome_bin = os.path.join(
-        dest, f"runtime/chromium/chrome/linux-{chrome_ver}/chrome-linux64/chrome"
+        dest,
+        f"runtime/chromium/chrome-headless-shell/linux-{chrome_ver}/{HS_DIR}/chrome-headless-shell",
     )
     if os.path.exists(chrome_bin):
-        print("chrome already present, skip", flush=True)
+        print("chrome-headless-shell already present, skip", flush=True)
         return
-    zpath = os.path.join(dest, "runtime/chrome.zip")
+    zpath = os.path.join(dest, "runtime/chrome-headless-shell.zip")
     mirrors = [
-        f"https://cdn.npmmirror.com/binaries/chrome-for-testing/{chrome_ver}/linux64/chrome-linux64.zip",
-        f"https://storage.googleapis.com/chrome-for-testing-public/{chrome_ver}/linux64/chrome-linux64.zip",
+        f"https://cdn.npmmirror.com/binaries/chrome-for-testing/{chrome_ver}/linux64/{HS_DIR}.zip",
+        f"https://storage.googleapis.com/chrome-for-testing-public/{chrome_ver}/linux64/{HS_DIR}.zip",
     ]
     done = False
     for mi, murl in enumerate(mirrors, 1):
-        print(f"[chrome mirror {mi}/{len(mirrors)}] {murl}", flush=True)
+        print(f"[chrome-headless-shell mirror {mi}/{len(mirrors)}] {murl}", flush=True)
         try:
             dl_stream(murl, zpath, max_retries=12)
             if os.path.getsize(zpath) < 50_000_000:
-                raise RuntimeError("chrome.zip too small, likely error page")
+                raise RuntimeError("headless-shell.zip too small, likely error page")
             done = True
             break
         except Exception as e:
@@ -159,21 +170,21 @@ def fetch_chrome(dest, chrome_ver):
             if os.path.exists(zpath):
                 os.remove(zpath)  # 不同 host 偏移无意义，换源重下
     if not done:
-        raise SystemExit("chrome download failed")
+        raise SystemExit("chrome-headless-shell download failed")
 
-    chrome_dest = os.path.join(dest, f"runtime/chromium/chrome/linux-{chrome_ver}")
+    chrome_dest = os.path.join(dest, f"runtime/chromium/chrome-headless-shell/linux-{chrome_ver}")
     os.makedirs(chrome_dest, exist_ok=True)
     with zipfile.ZipFile(zpath) as z:
         z.extractall(chrome_dest)
     os.remove(zpath)
-    for b in glob.glob(os.path.join(chrome_dest, "chrome-linux64/chrome")):
+    for b in glob.glob(os.path.join(chrome_dest, HS_DIR, "chrome-headless-shell")):
         try:
             os.chmod(b, 0o755)
         except OSError:
             pass
-    print("chrome extracted:", os.path.exists(chrome_bin), flush=True)
+    print("chrome-headless-shell extracted:", os.path.exists(chrome_bin), flush=True)
     if not os.path.exists(chrome_bin):
-        raise SystemExit("chrome extraction failed")
+        raise SystemExit("chrome-headless-shell extraction failed")
 
 
 def _rm(p):
@@ -204,11 +215,18 @@ def prune_runtime(dest):
     ):
         probes.append((rel, os.path.join(dest, "runtime", rel)))
 
-    chrome_bases = glob.glob(os.path.join(dest, "runtime/chromium/chrome/linux-*"))
+    chrome_bases = (
+        glob.glob(os.path.join(dest, "runtime/chromium/chrome-headless-shell/linux-*"))
+        + glob.glob(os.path.join(dest, "runtime/chromium/chrome/linux-*"))
+    )
     for base in chrome_bases:
-        for rel in ("WidevineCdm", "chrome_crashpad_handler", "hyphen-data"):
-            probes.append((os.path.join("chromium", os.path.basename(base), rel),
-                           os.path.join(base, "chrome-linux64", rel)))
+        for sub in (HS_DIR, "chrome-linux64"):
+            inner = os.path.join(base, sub)
+            if not os.path.isdir(inner):
+                continue
+            for rel in ("WidevineCdm", "chrome_crashpad_handler", "hyphen-data", "LICENSE.headless_shell"):
+                probes.append((os.path.join("chromium", os.path.basename(base), sub, rel),
+                               os.path.join(inner, rel)))
 
     removed, skipped = [], []
     for label, path in probes:
@@ -222,17 +240,18 @@ def prune_runtime(dest):
     keep = {"en-US.pak", "zh-CN.pak"}
     dropped = 0
     for base in chrome_bases:
-        ldir = os.path.join(base, "chrome-linux64", "locales")
-        if not os.path.isdir(ldir):
-            continue
-        for name in os.listdir(ldir):
-            if name in keep:
+        for sub in (HS_DIR, "chrome-linux64"):
+            ldir = os.path.join(base, sub, "locales")
+            if not os.path.isdir(ldir):
                 continue
-            try:
-                os.remove(os.path.join(ldir, name))
-                dropped += 1
-            except OSError:
-                pass
+            for name in os.listdir(ldir):
+                if name in keep:
+                    continue
+                try:
+                    os.remove(os.path.join(ldir, name))
+                    dropped += 1
+                except OSError:
+                    pass
 
     print(f"  prune: 删除 {len(removed)} 项 + {dropped} 个 locales 语言包"
           f"{'（已裁过，跳过 ' + str(len(skipped)) + ' 项）' if skipped else ''}", flush=True)
@@ -244,6 +263,8 @@ def main():
     ap.add_argument("--upstream", default=None, help="上游源码目录（用于推断 Node 版本）")
     ap.add_argument("--node-major", default=None)
     ap.add_argument("--chrome-version", default=None)
+    ap.add_argument("--skip-node", action="store_true",
+                    help="不打包内置 node（改用系统中的 node，如飞牛 nodejs_v22 应用的 /usr/local/bin/node）")
     a = ap.parse_args()
 
     dest = os.path.abspath(a.dest)
@@ -254,8 +275,12 @@ def main():
         major = infer_node_major(a.upstream or ".")
     chrome_ver = a.chrome_version or os.environ.get("CHROME_VERSION") or DEFAULT_CHROME_VERSION
 
-    print(f"=== fetch runtime -> {dest} (node {major}.x, chrome {chrome_ver}) ===", flush=True)
-    fetch_node(dest, major)
+    print(f"=== fetch runtime -> {dest} (node {'系统(跳过打包)' if a.skip_node else major + '.x'}, "
+          f"chrome-headless-shell {chrome_ver}) ===", flush=True)
+    if not a.skip_node:
+        fetch_node(dest, major)
+    else:
+        print("skip-node：不下载内置 node（cmd/main 会用系统的 /usr/local/bin/node）", flush=True)
     fetch_chrome(dest, chrome_ver)
     prune_runtime(dest)
     print("ALL DONE", flush=True)

@@ -619,11 +619,29 @@ patch(
     "      apiPrefix: (process.env.FNPOS_BASE ? process.env.FNPOS_BASE.replace(/\\/+$/, '') : '') + (pass ? '/' + pass : '')",
 )
 
+# ---------- utils/browserLauncher.js: headless:true → 'shell'（配合 chrome-headless-shell） ----------
+patch(
+    "browserLauncher.js: headless:true 改用 puppeteer 'shell' 模式（配合 chrome-headless-shell）",
+    "utils/browserLauncher.js",
+    "      const browser = await launchImpl({\n"
+    "        ...launchOptions,\n"
+    "        headless,\n"
+    "        args: [...BASE_ARGS, ...platformArgs(exists), ...extraArgs],\n",
+    "      const browser = await launchImpl({\n"
+    "        ...launchOptions,\n"
+    "        // fnOS 补丁：打包的是 chrome-headless-shell（无头抓取专用，比完整 chrome 小 ~56MB zip）。\n"
+    "        // puppeteer 只有 headless:'shell' 才按无头专用二进制的方式启动；原来的 headless:true\n"
+    "        // 是「新无头」，需要完整 Chrome。headless:false（可见浏览器——NAS 无显示本来就不可用）保持原值。\n"
+    "        headless: headless === true ? 'shell' : headless,\n"
+    "        args: [...BASE_ARGS, ...platformArgs(exists), ...extraArgs],\n",
+)
+
 # 补丁已应用后的标记串（用于幂等检测）
 ALREADY_MARKERS = [
     ("app.js", "function fnosBasePrefix"),
     ("web/admin.html", "p.endsWith('/index.cgi')"),
     ("utils/systemConfigAPI.js", "FNPOS_BASE"),
+    ("utils/browserLauncher.js", "headless === true ? 'shell' : headless"),
 ]
 
 

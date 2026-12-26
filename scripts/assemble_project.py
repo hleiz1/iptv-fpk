@@ -26,6 +26,7 @@ fnOS 上 `cmd/main` 无法执行、node/chrome 也无法执行 —— 应用直�
     python3 assemble_project.py --app <已打补丁的上游目录> --payload <payload目录> --out <项目目录>
 """
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -117,19 +118,20 @@ def main():
     out = os.path.abspath(a.out)
 
     # 前置校验：运行时与依赖必须在，否则打出来的包装上也跑不起来
-    if not os.path.exists(os.path.join(app, "runtime/node/bin/node")):
-        print("[FAIL] 缺少 runtime/node/bin/node，请先运行 fetch_runtime.py", file=sys.stderr)
-        return 1
+    # 注意：**不再要求内置 node**（fetch_runtime --skip-node）——运行时用系统 node
+    #（飞牛上为 nodejs_v22 应用的 /usr/local/bin/node），由 cmd/main 启动时查找并检查版本。
+    # 浏览器优先 chrome-headless-shell（新布局），旧布局（完整 chrome）兜底。
     chrome = None
-    cdir = os.path.join(app, "runtime/chromium/chrome")
-    if os.path.isdir(cdir):
-        for d in os.listdir(cdir):
-            cand = os.path.join(cdir, d, "chrome-linux64/chrome")
-            if os.path.exists(cand):
-                chrome = cand
-                break
+    for pat in (
+        "runtime/chromium/chrome-headless-shell/linux-*/chrome-headless-shell-linux64/chrome-headless-shell",
+        "runtime/chromium/chrome/linux-*/chrome-linux64/chrome",
+    ):
+        hits = glob.glob(os.path.join(app, pat))
+        if hits:
+            chrome = hits[0]
+            break
     if not chrome:
-        print("[FAIL] 缺少内置 Chromium，请先运行 fetch_runtime.py", file=sys.stderr)
+        print("[FAIL] 缺少内置浏览器（chrome-headless-shell），请先运行 fetch_runtime.py", file=sys.stderr)
         return 1
     if not os.path.isdir(os.path.join(app, "node_modules")):
         print("[FAIL] 缺少 node_modules，请先 npm ci", file=sys.stderr)
@@ -184,7 +186,8 @@ def main():
     # 且 chmod 不真正生效。所以可执行位检查只在 POSIX 平台上做（CI 跑在 Linux）。
     problems = []
     check_exec = (os.name != "nt")
-    for rel in ("cmd/main", "cmd/apply-update.sh", "app/runtime/node/bin/node"):
+    chrome_rel = "app/" + os.path.relpath(chrome, app).replace(os.sep, "/")
+    for rel in ("cmd/main", "cmd/apply-update.sh", chrome_rel):
         p = os.path.join(out, rel)
         if not os.path.exists(p):
             problems.append(f"缺失 {rel}")
