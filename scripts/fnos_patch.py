@@ -712,7 +712,7 @@ patch(
 
 # ---------- admin.html: 裸 MPEG-TS(.ts) 用 mpegts.js 播放（电信 itv） ----------
 patch(
-    'admin.html: 裸 MPEG-TS(.ts) 用 mpegts.js 播放（电信 itv）',
+    'admin.html: 裸 MPEG-TS(.ts) 用 mpegts.js 播放（电信 itv，带起播超时+自动重试）',
     "web/admin.html",
     r'''                if (/\.flv(?:[?#]|$)/i.test(url)) {
                     await loadScriptOnce('player-assets/mpegts.js', () => window.mpegts);
@@ -720,18 +720,72 @@ patch(
                     if (!mpegts.getFeatureList().mseLivePlayback) throw new Error('当前浏览器不支持 FLV 直播，请复制地址用播放器打开');
                     const engine = mpegts.createPlayer({ type: 'flv', isLive: true, url }, { enableWorker: false, lazyLoad: false });
                     engine.on(mpegts.Events.ERROR, (type, detail) => session === inlinePlayerSession && inlinePlayerStatus(`播放失败：${detail || type}，可尝试「新窗口打开」，或复制地址用播放器打开`, true));
+                    engine.attachMediaElement(video);
+                    engine.load();
+                    inlinePlayerCleanup = () => { engine.pause(); engine.unload(); engine.detachMediaElement(); engine.destroy(); };
 ''',
     r'''                // fnOS 补丁：裸 MPEG-TS 也用 mpegts.js 播 —— 电信 itv 的 /itv/rtp/*.ts（udpxy 组播转 HTTP）
                 // 是原始 TS 流，不是 HLS/FLV，之前只认 .flv → 落到 <video src> 直接失败。
                 // mpegts.js 的 createPlayer 支持 type:'mpegts'（MSEPlayer 允许 mpegts/m2ts/flv）。
+                // 组播/udpxy 起流慢、上游偶发断流时，再加「起播超时 + 自动重试」，
+                // 免得播放窗一直停在「正在连接媒体…」不动。
                 const isFlvUrl = /\.flv(?:[?#]|$)/i.test(url);
                 const isTsUrl = !isFlvUrl && /\.ts(?:[?#]|$)/i.test(url);
                 if (isFlvUrl || isTsUrl) {
                     await loadScriptOnce('player-assets/mpegts.js', () => window.mpegts);
                     if (session !== inlinePlayerSession) return;
                     if (!mpegts.getFeatureList().mseLivePlayback) throw new Error('当前浏览器不支持直播播放（MSE），请复制地址用播放器打开');
-                    const engine = mpegts.createPlayer({ type: isFlvUrl ? 'flv' : 'mpegts', isLive: true, url }, { enableWorker: false, lazyLoad: false });
-                    engine.on(mpegts.Events.ERROR, (type, detail) => session === inlinePlayerSession && inlinePlayerStatus(`播放失败：${detail || type}，可尝试「新窗口打开」，或复制地址用播放器打开`, true));
+                    const LIVE_MAX_TRIES = 3;      // 首次 + 最多重试 2 次
+                    const LIVE_CONNECT_MS = 7000;  // 7 秒还没解析出媒体信息就按起播失败处理
+                    let liveEngine = null;
+                    let liveTries = 0;
+                    let liveStartTimer = 0;
+                    let liveRetryTimer = 0;
+                    const dropLiveEngine = () => {
+                        clearTimeout(liveStartTimer);
+                        clearTimeout(liveRetryTimer);
+                        const old = liveEngine;
+                        liveEngine = null;
+                        if (!old) return;
+                        try { old.off(mpegts.Events.ERROR, onLiveError); old.off(mpegts.Events.MEDIA_INFO, onLiveInfo); old.off(mpegts.Events.LOADING_COMPLETE, onLiveDone); } catch (e) {}
+                        try { old.pause(); old.unload(); old.detachMediaElement(); old.destroy(); } catch (e) {}
+                    };
+                    const onLiveInfo = () => {
+                        if (session !== inlinePlayerSession || !liveEngine) return;
+                        clearTimeout(liveStartTimer);
+                        inlinePlayerStatus('');
+                        video.play().catch(() => {});
+                    };
+                    const onLiveDone = () => { if (session === inlinePlayerSession && liveEngine) retryLive('流中断'); };
+                    const onLiveError = (type, detail) => { if (session === inlinePlayerSession && liveEngine) retryLive(detail || type); };
+                    const retryLive = (why) => {
+                        if (session !== inlinePlayerSession) return;
+                        dropLiveEngine();
+                        if (liveTries >= LIVE_MAX_TRIES) {
+                            inlinePlayerStatus(`播放失败：${why || '无数据'}（已重试 ${LIVE_MAX_TRIES - 1} 次）。可点上方换个源，或「新窗口打开」用播放器打开`, true);
+                            return;
+                        }
+                        inlinePlayerStatus(`连接中（${why || '等待数据'}），正在重试 ${liveTries}/${LIVE_MAX_TRIES - 1}…`);
+                        liveRetryTimer = setTimeout(startLiveEngine, 800);
+                    };
+                    const startLiveEngine = () => {
+                        if (session !== inlinePlayerSession) return;
+                        dropLiveEngine();
+                        liveTries++;
+                        const engine = mpegts.createPlayer({ type: isFlvUrl ? 'flv' : 'mpegts', isLive: true, url }, { enableWorker: false, lazyLoad: false, autoCleanupSourceBuffer: true });
+                        liveEngine = engine;
+                        engine.on(mpegts.Events.ERROR, onLiveError);
+                        engine.on(mpegts.Events.MEDIA_INFO, onLiveInfo);
+                        engine.on(mpegts.Events.LOADING_COMPLETE, onLiveDone);
+                        engine.attachMediaElement(video);
+                        engine.load();
+                        clearTimeout(liveStartTimer);
+                        liveStartTimer = setTimeout(() => {
+                            if (session === inlinePlayerSession && engine === liveEngine) retryLive('连接超时');
+                        }, LIVE_CONNECT_MS);
+                    };
+                    startLiveEngine();
+                    inlinePlayerCleanup = () => { dropLiveEngine(); };
 ''',
 )
 
