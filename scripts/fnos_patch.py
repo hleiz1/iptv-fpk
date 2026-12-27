@@ -636,12 +636,185 @@ patch(
     "        args: [...BASE_ARGS, ...platformArgs(exists), ...extraArgs],\n",
 )
 
+# ---------- admin.html: 订阅地址可手工修改（localStorage 记忆） ----------
+patch(
+    'admin.html: 订阅地址可手工修改（localStorage 记忆）',
+    "web/admin.html",
+    r'''            const q = profileQuery();
+            const playlistPath = '/interface.m3u';
+            const m3u = base + playlistPath + q;
+            const m3uCompat = m3u + (q ? '&relay=1' : '?relay=1');   // 兼容版：清单直出，给不跟随 302 的播放器（issue #98）
+            const m3uProxy = m3u + (q ? '&relay=2' : '?relay=2');    // 全代理版：清单 + 分片都经服务器，给兼容版仍播不了的播放器（issue #98）
+            const epg = base + '/playback.xml';
+''',
+    r'''            const q = profileQuery();
+            const playlistPath = '/interface.m3u';
+            // fnOS 补丁：订阅地址可手工更改（仅本浏览器 localStorage 记住；留空 / 点「恢复默认」= 用自动生成的地址）。
+            // 改后 普通版 / 兼容版 / 全代理版 都按改后的地址派生（relay 参数自动接在 ? 或 & 后面）。
+            let subOverride = '';
+            try { subOverride = localStorage.getItem('iptv_subscribe_override') || ''; } catch (e) {}
+            const m3uDefault = base + playlistPath + q;
+            const m3u = subOverride || m3uDefault;
+            const addRelay = (u, n) => u + ((u.includes('?') ? '&' : '?') + 'relay=' + n);
+            const m3uCompat = addRelay(m3u, 1);   // 兼容版：清单直出，给不跟随 302 的播放器（issue #98）
+            const m3uProxy = addRelay(m3u, 2);    // 全代理版：清单 + 分片都经服务器，给兼容版仍播不了的播放器（issue #98）
+            const epg = base + '/playback.xml';
+''',
+)
+
+# ---------- admin.html: 订阅地址栏加「✎ 改 / 恢复默认」按钮 ----------
+patch(
+    'admin.html: 订阅地址栏加「✎ 改 / 恢复默认」按钮',
+    "web/admin.html",
+    r'''                + `<button class="sb-copy sb-copy-muted" onclick="copyToClipboard('${m3uProxy.replace(/'/g, "\\'")}', '全代理版订阅地址')" title="播放清单和媒体都由服务器转发，会占用服务器带宽。">全代理版</button>`
+''',
+    r'''                + `<button class="sb-copy sb-copy-muted" onclick="copyToClipboard('${m3uProxy.replace(/'/g, "\\'")}', '全代理版订阅地址')" title="播放清单和媒体都由服务器转发，会占用服务器带宽。">全代理版</button>`
+                + `<button class="sb-copy sb-copy-muted" onclick="editSubscribeAddress()" title="手工修改订阅地址（仅本浏览器记住；留空 = 恢复默认）">✎ 改</button>`
+                + (subOverride ? `<button class="sb-copy sb-copy-muted" onclick="resetSubscribeAddress()" title="恢复默认的订阅地址">恢复默认</button>` : '')
+''',
+)
+
+# ---------- admin.html: 定义 editSubscribeAddress / resetSubscribeAddress ----------
+patch(
+    'admin.html: 定义 editSubscribeAddress / resetSubscribeAddress',
+    "web/admin.html",
+    r'''            bar.innerHTML = html;
+        }
+
+        // 三栏高度跟着顶部实际高度走：量出三栏上方（顶栏、标题卡、间距）和下方（面板内边距、
+''',
+    r'''            bar.innerHTML = html;
+        }
+        // fnOS 补丁：手工修改订阅地址（仅本浏览器 localStorage 记住；空 = 恢复默认）
+        function editSubscribeAddress() {
+            let cur = '';
+            try { cur = localStorage.getItem('iptv_subscribe_override') || ''; } catch (e) {}
+            if (!cur) cur = window.location.origin + API_PREFIX + '/interface.m3u' + profileQuery();
+            const next = window.prompt('手工修改订阅地址（留空 = 恢复默认）', cur);
+            if (next === null) return;
+            try {
+                const v = next.trim();
+                if (v) localStorage.setItem('iptv_subscribe_override', v);
+                else localStorage.removeItem('iptv_subscribe_override');
+            } catch (e) {}
+            renderSubscribeBar();
+            showStatus(next.trim() ? '订阅地址已改成手工值（仅本浏览器记住）' : '订阅地址已恢复默认', 'success');
+        }
+        function resetSubscribeAddress() {
+            try { localStorage.removeItem('iptv_subscribe_override'); } catch (e) {}
+            renderSubscribeBar();
+            showStatus('订阅地址已恢复默认', 'success');
+        }
+
+        // 三栏高度跟着顶部实际高度走：量出三栏上方（顶栏、标题卡、间距）和下方（面板内边距、
+''',
+)
+
+# ---------- admin.html: 裸 MPEG-TS(.ts) 用 mpegts.js 播放（电信 itv） ----------
+patch(
+    'admin.html: 裸 MPEG-TS(.ts) 用 mpegts.js 播放（电信 itv）',
+    "web/admin.html",
+    r'''                if (/\.flv(?:[?#]|$)/i.test(url)) {
+                    await loadScriptOnce('player-assets/mpegts.js', () => window.mpegts);
+                    if (session !== inlinePlayerSession) return;
+                    if (!mpegts.getFeatureList().mseLivePlayback) throw new Error('当前浏览器不支持 FLV 直播，请复制地址用播放器打开');
+                    const engine = mpegts.createPlayer({ type: 'flv', isLive: true, url }, { enableWorker: false, lazyLoad: false });
+                    engine.on(mpegts.Events.ERROR, (type, detail) => session === inlinePlayerSession && inlinePlayerStatus(`播放失败：${detail || type}，可尝试「新窗口打开」，或复制地址用播放器打开`, true));
+''',
+    r'''                // fnOS 补丁：裸 MPEG-TS 也用 mpegts.js 播 —— 电信 itv 的 /itv/rtp/*.ts（udpxy 组播转 HTTP）
+                // 是原始 TS 流，不是 HLS/FLV，之前只认 .flv → 落到 <video src> 直接失败。
+                // mpegts.js 的 createPlayer 支持 type:'mpegts'（MSEPlayer 允许 mpegts/m2ts/flv）。
+                const isFlvUrl = /\.flv(?:[?#]|$)/i.test(url);
+                const isTsUrl = !isFlvUrl && /\.ts(?:[?#]|$)/i.test(url);
+                if (isFlvUrl || isTsUrl) {
+                    await loadScriptOnce('player-assets/mpegts.js', () => window.mpegts);
+                    if (session !== inlinePlayerSession) return;
+                    if (!mpegts.getFeatureList().mseLivePlayback) throw new Error('当前浏览器不支持直播播放（MSE），请复制地址用播放器打开');
+                    const engine = mpegts.createPlayer({ type: isFlvUrl ? 'flv' : 'mpegts', isLive: true, url }, { enableWorker: false, lazyLoad: false });
+                    engine.on(mpegts.Events.ERROR, (type, detail) => session === inlinePlayerSession && inlinePlayerStatus(`播放失败：${detail || type}，可尝试「新窗口打开」，或复制地址用播放器打开`, true));
+''',
+)
+
+# ---------- admin.html: 播放弹窗加多源切换容器 #inlinePlayerSources ----------
+patch(
+    'admin.html: 播放弹窗加多源切换容器 #inlinePlayerSources',
+    "web/admin.html",
+    r'''        <div class="inline-player-top">
+            <strong id="inlinePlayerTitle"></strong>
+            <div class="inline-player-tools">
+                <button class="btn btn-sm" onclick="openInlinePlayerPage()">新窗口打开</button>
+                <button class="btn btn-sm" onclick="closeInlinePlayer()">关闭</button>
+            </div>
+        </div>
+        <div class="inline-player-frame">
+''',
+    r'''        <div class="inline-player-top">
+            <strong id="inlinePlayerTitle"></strong>
+            <div class="inline-player-tools">
+                <button class="btn btn-sm" onclick="openInlinePlayerPage()">新窗口打开</button>
+                <button class="btn btn-sm" onclick="closeInlinePlayer()">关闭</button>
+            </div>
+        </div>
+        <!-- fnOS 补丁：同名多源切换条（由 renderInlineSources 渲染，仅 ≥2 条同名线路时显示） -->
+        <div id="inlinePlayerSources" style="display:none;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 2px 0;"></div>
+        <div class="inline-player-frame">
+''',
+)
+
+# ---------- admin.html: 播放窗同名多源切换逻辑 ----------
+patch(
+    'admin.html: 播放窗同名多源切换逻辑',
+    "web/admin.html",
+    r'''        async function playInline(rawUrl, name, logo = '') {
+            if (!rawUrl) { showStatus('该频道没有播放地址', 'error'); return; }
+            const url = browserPlaybackUrl(rawUrl.replace(/\$\{replace\}/g, inlinePlayerBaseUrl()));
+''',
+    r'''        // fnOS 补丁：播放窗内同名多源切换 —— 弹窗里列出同名的其他线路（同一台的多条源），点一下直接换源重播
+        let inlineSourceLines = [];
+        function renderInlineSources(name, rawUrl) {
+            const box = document.getElementById('inlinePlayerSources');
+            if (!box) return;
+            let lines = [];
+            try {
+                if (typeof collectChannelLines === 'function' && typeof sameNameKey === 'function') {
+                    const nk = sameNameKey(name);
+                    lines = collectChannelLines().filter(l => !l.hidden && l.channel && l.channel.url && sameNameKey(l.name) === nk);
+                }
+            } catch (e) { lines = []; }
+            inlineSourceLines = lines;
+            if (lines.length < 2) { box.style.display = 'none'; box.innerHTML = ''; return; }
+            const resolveUrl = u => { try { return new URL(String(u).replace(/\$\{replace\}/g, inlinePlayerBaseUrl()), location.href).href; } catch (e) { return String(u); } };
+            const cur = resolveUrl(rawUrl);
+            box.style.display = 'flex';
+            box.innerHTML = lines.map((l, i) => {
+                let label = '源';
+                try { if (typeof sourceNamesFor === 'function') { const s = sourceNamesFor(l.channel); if (s && s.length) label = s.join('+'); } } catch (e) {}
+                let host = '';
+                try { if (typeof lineHostLabel === 'function') host = lineHostLabel(l.channel.url) || ''; } catch (e) {}
+                const isCur = resolveUrl(l.channel.url) === cur;
+                return `<button type="button" class="btn btn-sm" onclick="playInlineSource(${i})" title="${escapeHtml(String(l.channel.url))}"${isCur ? ' style="border-color:#1890ff;color:#1890ff;font-weight:600;"' : ''}>${isCur ? '● ' : ''}${i + 1}. ${escapeHtml(label)}${host ? ' · ' + escapeHtml(host) : ''}</button>`;
+            }).join('');
+        }
+        function playInlineSource(i) {
+            const l = inlineSourceLines[i];
+            if (l) playInline(l.channel.url, l.name, l.channel.logo || '');
+        }
+        async function playInline(rawUrl, name, logo = '') {
+            if (!rawUrl) { showStatus('该频道没有播放地址', 'error'); return; }
+            const url = browserPlaybackUrl(rawUrl.replace(/\$\{replace\}/g, inlinePlayerBaseUrl()));
+            try { renderInlineSources(name, rawUrl); } catch (e) {}
+''',
+)
+
 # 补丁已应用后的标记串（用于幂等检测）
 ALREADY_MARKERS = [
     ("app.js", "function fnosBasePrefix"),
     ("web/admin.html", "p.endsWith('/index.cgi')"),
     ("utils/systemConfigAPI.js", "FNPOS_BASE"),
     ("utils/browserLauncher.js", "headless === true ? 'shell' : headless"),
+    ("web/admin.html", "iptv_subscribe_override"),
+    ("web/admin.html", "id=\"inlinePlayerSources\""),
+    ("web/admin.html", "type: isFlvUrl ? 'flv' : 'mpegts'"),
 ]
 
 
