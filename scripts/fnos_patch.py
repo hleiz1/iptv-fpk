@@ -623,17 +623,19 @@ patch(
 patch(
     "browserLauncher.js: headless:true 改用 puppeteer 'shell' 模式（配合 chrome-headless-shell）",
     "utils/browserLauncher.js",
+    # v5.34 起上游把这段的 args 从 BASE_ARGS 改名成 baseArgs（allowGpu 时先 filter 掉 --disable-gpu）：
+    #   const baseArgs = allowGpu ? BASE_ARGS.filter(...) : BASE_ARGS
     "      const browser = await launchImpl({\n"
     "        ...launchOptions,\n"
     "        headless,\n"
-    "        args: [...BASE_ARGS, ...platformArgs(exists), ...extraArgs],\n",
+    "        args: [...baseArgs, ...platformArgs(exists), ...extraArgs],\n",
     "      const browser = await launchImpl({\n"
     "        ...launchOptions,\n"
     "        // fnOS 补丁：打包的是 chrome-headless-shell（无头抓取专用，比完整 chrome 小 ~56MB zip）。\n"
     "        // puppeteer 只有 headless:'shell' 才按无头专用二进制的方式启动；原来的 headless:true\n"
     "        // 是「新无头」，需要完整 Chrome。headless:false（可见浏览器——NAS 无显示本来就不可用）保持原值。\n"
     "        headless: headless === true ? 'shell' : headless,\n"
-    "        args: [...BASE_ARGS, ...platformArgs(exists), ...extraArgs],\n",
+    "        args: [...baseArgs, ...platformArgs(exists), ...extraArgs],\n",
 )
 
 # ---------- admin.html: 订阅地址可手工修改（localStorage 记忆） ----------
