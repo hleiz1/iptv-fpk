@@ -271,8 +271,8 @@ jobs:
 
           由 GitHub Actions 从上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 的 \`${VER}\` 源码自动构建。
 
-          - 内置 Node + Chromium 运行时，无需 NAS 预装环境
-          - 已应用飞牛适配补丁（子路径路由、重启拉起、一键自更新）
+          - 使用系统 Node（飞牛应用中心装 `nodejs_v22`，要求 ≥ 22）+ 内置 chrome-headless-shell（无头抓取专用），无需另装浏览器
+          - 已应用飞牛适配补丁（子路径路由、重启拉起、一键自更新、裸 TS 播放、版本更新 Server酱 通知）
           - 安装包：\`${NAME}\`（${SIZE}）
           - ${SIGN_NOTE}
 
