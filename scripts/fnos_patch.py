@@ -40,7 +40,7 @@ patch(
     'import { spawn } from "node:child_process"\n'
     'import { Readable, Transform } from "node:stream"\n'
     'import { pipeline } from "node:stream/promises"\n'
-    'import { createWriteStream } from "node:fs"\n'
+    'import { createWriteStream, writeFileSync, chmodSync } from "node:fs"\n'
     "import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'",
 )
 
@@ -53,6 +53,193 @@ patch(
 )
 
 # ---------- app.js: 2. fnOS 工具函数 + 子路径剥离 ----------
+UPDATE_NOTIFY_HELPERS = r'''// ===== fnOS 补丁：上游版本查询 + Server酱 新版本通知 =====
+const UPSTREAM_VERSION_REPO = (process.env.FNPOS_UPSTREAM_REPO || 'akiralereal/iptv').trim()
+
+function updateNotifyFilePath() {
+  return dataPath('update-notify.json')
+}
+
+function readUpdateNotifyConf() {
+  const conf = { enabled: false, sendKey: '', lastCheckAt: 0, lastUpstream: '', lastRelease: '', notifiedUpstream: '', notifiedRelease: '', lastSend: null }
+  try {
+    const raw = JSON.parse(readFileSync(updateNotifyFilePath(), 'utf8'))
+    if (raw && typeof raw === 'object') Object.assign(conf, raw)
+  } catch (e) { /* 首次运行：文件还不存在 */ }
+  return conf
+}
+
+function writeUpdateNotifyConf(conf) {
+  const file = updateNotifyFilePath()
+  writeFileSync(file, JSON.stringify(conf, null, 2))
+  try { chmodSync(file, 0o600) } catch (e) { /* 个别平台不支持就跳过 */ }
+}
+
+function maskServerChanKey(key) {
+  const s = String(key || '')
+  if (!s) return ''
+  return `${s.slice(0, 3)}…${s.slice(-4)}`
+}
+
+// 上游 akiralereal/iptv 最新的 tag（上游发版只打 tag，不一定建 Release，所以查 tags 而不是 releases/latest）
+async function fetchUpstreamLatestVersion() {
+  const apiUrl = `https://api.github.com/repos/${UPSTREAM_VERSION_REPO}/tags?per_page=100`
+  const mirrors = [
+    u => u,
+    u => u.replace('https://api.github.com/', 'https://ghfast.top/https://api.github.com/'),
+    u => u.replace('https://api.github.com/', 'https://gh-proxy.com/https://api.github.com/'),
+  ]
+  const toNums = v => String(v).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0)
+  const cmp = (a, b) => {
+    const A = toNums(a), B = toNums(b)
+    for (let i = 0; i < Math.max(A.length, B.length); i++) {
+      const d = (A[i] || 0) - (B[i] || 0)
+      if (d) return d
+    }
+    return 0
+  }
+  let lastErr = '所有镜像均失败'
+  for (const transform of mirrors) {
+    const url = transform(apiUrl)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10000)
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'iptv-fpk-update-checker', 'Accept': 'application/vnd.github+json' },
+        signal: controller.signal
+      })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const list = await resp.json()
+      const tags = (Array.isArray(list) ? list : []).map(t => String((t && t.name) || '').trim()).filter(t => /^v?\d+(\.\d+)+$/i.test(t))
+      if (!tags.length) throw new Error('上游 tags 里没有 semver 版本')
+      tags.sort(cmp)
+      return { ok: true, version: tags[tags.length - 1].replace(/^v/i, '') }
+    } catch (e) {
+      lastErr = e.message
+      printYellow(`上游 tags API ${(() => { try { return new URL(url).host } catch { return url } })()} 失败: ${e.message}`)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  return { ok: false, error: lastErr }
+}
+
+// Server酱：Turbo 的 SendKey（SCT 开头）走 sctapi.ftqq.com；Server酱³ 的 sctp<uid>t… 走各自域名
+async function serverChanSend(sendKey, title, desp) {
+  const key = String(sendKey || '').trim()
+  if (!key) return { ok: false, message: '还没有填 Server酱 SendKey' }
+  const m = /^sctp(\d+)t/i.exec(key)
+  const url = m
+    ? `https://${m[1]}.push.ft07.com/send/${encodeURIComponent(key)}.send`
+    : `https://sctapi.ftqq.com/${encodeURIComponent(key)}.send`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15000)
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: new URLSearchParams({ title: String(title || '').slice(0, 32), desp: String(desp || '').slice(0, 30000) }).toString(),
+      signal: controller.signal
+    })
+    const text = await resp.text()
+    let data = null
+    try { data = JSON.parse(text) } catch (e) { /* 非 JSON 响应 */ }
+    const code = data ? Number(data.code ?? data.errno) : NaN
+    if (resp.ok && code === 0) return { ok: true, message: '已发送' }
+    const detail = data ? (data.message || data.errmsg || JSON.stringify(data).slice(0, 140)) : text.slice(0, 140)
+    return { ok: false, message: `Server酱返回异常（HTTP ${resp.status}）: ${detail}` }
+  } catch (e) {
+    return { ok: false, message: `请求 Server酱失败: ${e.message}` }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function updateNotifyStatePayload(conf) {
+  return {
+    success: true,
+    enabled: !!conf.enabled,
+    hasKey: !!conf.sendKey,
+    keyHint: maskServerChanKey(conf.sendKey),
+    upstreamVersion: conf.lastUpstream || '',
+    releaseVersion: conf.lastRelease || '',
+    lastCheckAt: conf.lastCheckAt || 0,
+    lastSend: conf.lastSend || null,
+    upstreamRepo: UPSTREAM_VERSION_REPO
+  }
+}
+
+let versionNotifyRunning = false
+// 查一次「上游最新版本 / 本仓库最新 fpk」，与上次通知过的版本比对：
+//   ① 新 fpk 已发布、且比当前运行的高 → 推「可一键更新」；
+//   ② 上游有新版、而本仓库的包没跟上 → 推「多半是 GitHub Actions 构建失败」
+//      （v5.32~v5.34 就曾因上游改代码导致锚点不匹配、构建全红而应用端毫无感知）。
+// 同一版本只推一次（notifiedUpstream / notifiedRelease 落盘去重）；推送失败不记账，下一轮再试。
+async function checkVersionNotify(push = true) {
+  if (versionNotifyRunning) return { ok: false, message: '上一轮版本检查还没结束' }
+  versionNotifyRunning = true
+  try {
+    const requireVN = createRequire(import.meta.url)
+    const pkgVN = requireVN('./package.json')
+    const currentVersion = String(pkgVN.version || '')
+    const conf = readUpdateNotifyConf()
+    const releaseRepo = (process.env.FNPOS_UPDATE_REPO || 'hleiz1/iptv-fpk').trim()
+    const [up, own] = await Promise.all([fetchUpstreamLatestVersion(), fetchOwnLatestVersion(releaseRepo)])
+    conf.lastCheckAt = Date.now()
+    if (up.ok && up.version) conf.lastUpstream = up.version
+    if (own.ok && own.version) conf.lastRelease = own.version
+
+    const notices = []
+    if (push) {
+      if (own.ok && own.version && compareVersions(own.version, currentVersion) > 0 && compareVersions(own.version, conf.notifiedRelease || '0') > 0) {
+        notices.push({
+          kind: 'release',
+          version: own.version,
+          title: `新版本 v${own.version} 已发布`,
+          text: `当前运行 v${currentVersion}，本仓库已发布 v${own.version}。到后台「关于我们」点「检查更新 → 一键更新」即可升级。\n\nRelease: https://github.com/${releaseRepo}/releases/tag/v${own.version}`
+        })
+      }
+      const ourLatest = own.ok && own.version ? own.version : (conf.lastRelease || '')
+      if (up.ok && up.version && compareVersions(up.version, ourLatest || '0') > 0 && compareVersions(up.version, conf.notifiedUpstream || '0') > 0) {
+        notices.push({
+          kind: 'upstream',
+          version: up.version,
+          title: `上游已发布 v${up.version}，我们的包还没跟上`,
+          text: `上游 ${UPSTREAM_VERSION_REPO} 最新 v${up.version}，而本仓库最新 fpk 是 ${ourLatest ? 'v' + ourLatest : '（未知）'}。多半是 GitHub Actions 构建失败（上游改了代码、补丁锚点不匹配），请到仓库 Actions 看日志。\n\n上游: https://github.com/${UPSTREAM_VERSION_REPO}\n构建: https://github.com/${releaseRepo}/actions`
+        })
+      }
+    }
+
+    let sendResult = null
+    if (notices.length && conf.enabled && conf.sendKey) {
+      const title = notices.length === 1 ? `【iPTV】${notices[0].title}` : `【iPTV】${notices.length} 条版本通知`
+      const desp = notices.map(n => `**${n.title}**\n\n${n.text}`).join('\n\n---\n\n')
+      sendResult = await serverChanSend(conf.sendKey, title, desp)
+      conf.lastSend = { at: Date.now(), ok: !!sendResult.ok, message: sendResult.message, title }
+      if (sendResult.ok) {
+        for (const n of notices) {
+          if (n.kind === 'release') conf.notifiedRelease = n.version
+          else conf.notifiedUpstream = n.version
+        }
+        printGreen(`[版本通知] 已通过 Server酱 推送：${title}`)
+      } else {
+        printYellow(`[版本通知] Server酱 推送失败：${sendResult.message}`)
+      }
+    } else if (notices.length) {
+      printBlue(`[版本通知] 发现新版本但未开启推送或没填 SendKey：${notices.map(n => n.title).join('；')}`)
+    }
+    writeUpdateNotifyConf(conf)
+    return { ...updateNotifyStatePayload(conf), ok: true, notices: notices.length, message: sendResult ? sendResult.message : '' }
+  } catch (e) {
+    printRed(`[版本通知] 检查失败: ${e.message}`)
+    return { ok: false, message: e.message }
+  } finally {
+    versionNotifyRunning = false
+  }
+}
+
+'''
+
 FNOS_HELPERS = '''/**
  * fnOS 子路径兼容：第三方应用被托管在 /cgi/ThirdParty/<app>/index.cgi/ 下。
  * 这里把该前缀从请求路径剥掉，让后续所有路由/鉴权都基于「干净路径」工作。
@@ -306,6 +493,7 @@ async function applyFnosUpdate(targetVersion) {
   }
 }
 
+''' + UPDATE_NOTIFY_HELPERS + r'''
 async function handleRequest(req, res) {
 
   // 获取请求方法、URL 和请求头
@@ -862,6 +1050,269 @@ patch(
 ''',
 )
 
+
+# ---------- app.js: 7. 版本更新通知（Server酱）定时检查 ----------
+patch(
+    "app.js: 新版本自动检查 + Server酱 通知的定时任务",
+    "app.js",
+    "  setInterval(() => cleanCoreDumps(), 60 * 60 * 1000)\n",
+    "  setInterval(() => cleanCoreDumps(), 60 * 60 * 1000)\n"
+    "\n"
+    "  // fnOS 补丁：新版本自动检查（启动 45 秒后跑一次，之后每 30 分钟）——\n"
+    "  // 发现「上游发了新版但我们的包没跟上」或「新 fpk 已发布」且开启了 Server酱 通知才推送\n"
+    "  const runVersionNotifyCheck = () => { checkVersionNotify(true).catch(e => printYellow(`[版本通知] 检查异常: ${e.message}`)) }\n"
+    "  setTimeout(runVersionNotifyCheck, 45 * 1000)\n"
+    "  setInterval(runVersionNotifyCheck, 30 * 60 * 1000)\n",
+)
+
+# ---------- app.js: 8. /api/update-notify 路由（上游版本 / Server酱 配置 / 测试 / 立即检查） ----------
+UPDATE_NOTIFY_ROUTES = r"""    // fnOS 补丁：上游版本 + 新版本 Server酱 通知（「关于我们」页）
+    if (routePath === '/api/update-notify' && method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })
+      res.end(JSON.stringify(updateNotifyStatePayload(readUpdateNotifyConf())))
+      return
+    }
+
+    if (routePath === '/api/update-notify' && method === 'POST') {
+      try {
+        const data = JSON.parse((await readBody(req)) || '{}')
+        const conf = readUpdateNotifyConf()
+        if (data.enabled !== undefined) conf.enabled = !!data.enabled
+        if (typeof data.sendKey === 'string' && data.sendKey.trim()) conf.sendKey = data.sendKey.trim()
+        if (data.clearKey) conf.sendKey = ''
+        writeUpdateNotifyConf(conf)
+        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })
+        res.end(JSON.stringify(updateNotifyStatePayload(conf)))
+        printGreen(`版本更新通知已保存：${conf.enabled ? '已开启' : '已关闭'}${conf.sendKey ? '（已填 SendKey）' : '（未填 SendKey）'}`)
+      } catch (error) {
+        res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' })
+        res.end(JSON.stringify({ success: false, message: error.message }))
+      }
+      return
+    }
+
+    if (routePath === '/api/update-notify/test' && method === 'POST') {
+      try {
+        const data = JSON.parse((await readBody(req)) || '{}')
+        const conf = readUpdateNotifyConf()
+        const key = typeof data.sendKey === 'string' && data.sendKey.trim() ? data.sendKey.trim() : conf.sendKey
+        const requireVN = createRequire(import.meta.url)
+        const cur = String(requireVN('./package.json').version || '')
+        const result = await serverChanSend(key, '【iPTV】Server酱通知测试',
+          `收到这条说明「关于我们 → 版本更新通知」配置正确。\n\n当前版本: v${cur}\n上游最新: ${conf.lastUpstream ? 'v' + conf.lastUpstream : '（还没检查过）'}\n本仓库最新 fpk: ${conf.lastRelease ? 'v' + conf.lastRelease : '（还没检查过）'}`)
+        if (key && key === conf.sendKey) {
+          conf.lastSend = { at: Date.now(), ok: !!result.ok, message: result.message, title: 'Server酱通知测试' }
+          writeUpdateNotifyConf(conf)
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })
+        res.end(JSON.stringify({ success: !!result.ok, message: result.message }))
+      } catch (error) {
+        res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' })
+        res.end(JSON.stringify({ success: false, message: error.message }))
+      }
+      return
+    }
+
+    if (routePath === '/api/update-notify/check' && method === 'POST') {
+      const vnResult = await checkVersionNotify(true)
+      res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })
+      res.end(JSON.stringify(vnResult.ok
+        ? { ...updateNotifyStatePayload(readUpdateNotifyConf()), success: true, message: vnResult.message || '' }
+        : { success: false, message: vnResult.message || '检查失败' }))
+      return
+    }
+
+"""
+
+patch(
+    "app.js: 新增 /api/update-notify 系列路由（上游版本 + Server酱 通知配置）",
+    "app.js",
+    "    if (routePath === '/api/my-playlist-config' && method === 'POST') {\n",
+    UPDATE_NOTIFY_ROUTES + "    if (routePath === '/api/my-playlist-config' && method === 'POST') {\n",
+)
+
+# ---------- admin.html: 版本通知卡片 + 上游版本标记样式 ----------
+patch(
+    "admin.html: 关于我们页加版本通知卡片样式与上游版本样式",
+    "web/admin.html",
+    "        .about-community-card { grid-column: 1 / -1; }\n",
+    r"""        /* fnOS 补丁：版本通知卡片 + 上游版本标记 */
+        .about-notify-card { grid-column: 1 / -1; }
+        .about-notify-body { padding-left: 46px; }
+        .about-panel #upstreamVersionText { color: var(--ui-muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .about-community-card { grid-column: 1 / -1; }
+""",
+)
+
+# ---------- admin.html: 版本号旁显示上游最新版本 ----------
+patch(
+    "admin.html: 关于我们页版本号旁显示上游最新版本",
+    "web/admin.html",
+    "                                <button class=\"btn btn-sm\" onclick=\"checkUpdate()\" id=\"checkUpdateBtn\">检查更新</button>\n"
+    "                            </div>\n",
+    "                                <button class=\"btn btn-sm\" onclick=\"checkUpdate()\" id=\"checkUpdateBtn\">检查更新</button>\n"
+    "                                <span id=\"upstreamVersionText\" class=\"about-upstream-version\" title=\"上游 akiralereal/iptv 最新版本（GitHub tag）\">上游 —</span>\n"
+    "                            </div>\n",
+)
+
+# ---------- admin.html: 版本更新通知（Server酱）卡片 ----------
+patch(
+    "admin.html: 关于我们页加「版本更新通知（Server酱）」卡片",
+    "web/admin.html",
+    "                        <div class=\"about-community-card\">\n",
+    r"""                        <!-- fnOS 补丁：版本更新通知（Server酱） -->
+                        <div class="about-notify-card">
+                            <div class="about-card-heading">
+                                <span class="about-card-icon" aria-hidden="true">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                                        <path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8" />
+                                        <path d="M13.7 20a2 2 0 0 1-3.4 0" />
+                                    </svg>
+                                </span>
+                                <strong>版本更新通知（Server酱）</strong>
+                            </div>
+                            <div class="about-notify-body">
+                                <div class="system-config-hint" style="margin:0 0 10px;">
+                                    填上 <a href="https://sct.ftqq.com/" target="_blank" rel="noopener noreferrer">Server酱</a> 的 SendKey 并勾选开启后，后台每 30 分钟对比一次「上游 iptv 最新版本」和「本仓库最新 fpk」，这两种情况会推一条消息到你的微信（同一版本只推一次）：
+                                    ① 上游发了新版、但我们的包还没跟上（多半是 GitHub Actions 构建失败）；② 新 fpk 已发布、可以一键更新。
+                                </div>
+                                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                                    <input id="scSendKey" type="password" autocomplete="off" placeholder="Server酱 SendKey（SCT 或 sctp 开头）" style="flex:1;min-width:230px;padding:7px 10px;border:1px solid var(--ui-line);border-radius:6px;background:var(--ui-surface);color:var(--ui-text);font-size:13px;" />
+                                    <label style="display:inline-flex;gap:6px;align-items:center;font-size:13px;color:var(--ui-text);cursor:pointer;white-space:nowrap;" title="勾选后才会自动推送">
+                                        <input type="checkbox" id="scEnabled" onchange="saveUpdateNotify()" /> 有新版本时通知
+                                    </label>
+                                    <button class="btn btn-sm" onclick="saveUpdateNotify()" id="scSaveBtn">保存</button>
+                                    <button class="btn btn-sm" onclick="testUpdateNotify()" id="scTestBtn">发测试</button>
+                                </div>
+                                <div id="scStatus" class="system-config-hint" style="margin:8px 0 0;"></div>
+                            </div>
+                        </div>
+                        <div class="about-community-card">
+""",
+)
+
+# ---------- admin.html: 版本通知前端逻辑 + 进入关于页时加载 ----------
+patch(
+    "admin.html: 版本通知前端逻辑（读取/保存/测试 Server酱 配置）",
+    "web/admin.html",
+    "        // 检查更新\n"
+    "        async function checkUpdate() {\n",
+    r"""        // ===== fnOS 补丁：上游版本 + 版本更新通知（Server酱）=====
+        async function loadUpdateNotify() {
+            try {
+                const res = await fetch(API_PREFIX + '/api/update-notify', { cache: 'no-store' });
+                const d = await res.json();
+                if (!d || !d.success) return;
+                renderUpdateNotify(d);
+                // 缓存超过 10 分钟就顺手刷新一次（顺带把「上游版本」更新到最新）
+                if (!d.lastCheckAt || Date.now() - d.lastCheckAt > 10 * 60 * 1000) refreshUpdateNotify(true);
+            } catch (e) { /* 拿不到就保持原样 */ }
+        }
+        async function refreshUpdateNotify(quiet) {
+            try {
+                const res = await fetch(API_PREFIX + '/api/update-notify/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const d = await res.json();
+                if (d && d.success) renderUpdateNotify(d);
+                else if (!quiet && d && d.message) showStatus('检查失败: ' + d.message, 'error');
+            } catch (e) { if (!quiet) showStatus('检查失败: ' + e.message, 'error'); }
+        }
+        function renderUpdateNotify(d) {
+            const keyEl = document.getElementById('scSendKey');
+            const enEl = document.getElementById('scEnabled');
+            const stEl = document.getElementById('scStatus');
+            const upEl = document.getElementById('upstreamVersionText');
+            if (upEl) {
+                upEl.textContent = d.upstreamVersion ? `上游 v${d.upstreamVersion}` : '上游 —';
+                upEl.title = d.upstreamVersion
+                    ? `上游 ${d.upstreamRepo || 'akiralereal/iptv'} 最新版本 v${d.upstreamVersion}`
+                    : '上游最新版本（还没查到）';
+            }
+            if (enEl) enEl.checked = !!d.enabled;
+            if (keyEl) {
+                keyEl.value = '';
+                keyEl.placeholder = d.hasKey ? `SendKey 已保存（${d.keyHint}），留空不改` : 'Server酱 SendKey（SCT 或 sctp 开头）';
+            }
+            if (stEl) {
+                const parts = [];
+                parts.push(d.hasKey ? (d.enabled ? '自动通知已开启' : '已填 SendKey，但未勾选「有新版本时通知」') : '还没填 SendKey');
+                if (d.releaseVersion) parts.push(`本仓库最新 fpk v${d.releaseVersion}`);
+                if (d.lastCheckAt) parts.push(`上次检查 ${new Date(d.lastCheckAt).toLocaleString()}`);
+                if (d.lastSend) parts.push(`上次推送${d.lastSend.ok ? '成功' : '失败：' + (d.lastSend.message || '')}（${new Date(d.lastSend.at).toLocaleString()}）`);
+                stEl.textContent = parts.join(' · ');
+            }
+        }
+        async function saveUpdateNotify() {
+            const keyEl = document.getElementById('scSendKey');
+            const enEl = document.getElementById('scEnabled');
+            const stEl = document.getElementById('scStatus');
+            const key = keyEl ? keyEl.value.trim() : '';
+            const body = { enabled: !!(enEl && enEl.checked) };
+            if (key) body.sendKey = key;
+            try {
+                const res = await fetch(API_PREFIX + '/api/update-notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                const d = await res.json();
+                if (!d || !d.success) { if (stEl) stEl.textContent = '保存失败: ' + ((d && d.message) || '未知错误'); return; }
+                renderUpdateNotify(d);
+                showStatus(d.enabled ? '已开启：有新版本时通过 Server酱 通知' : '已保存：自动通知已关闭', 'success');
+            } catch (e) { if (stEl) stEl.textContent = '保存失败: ' + e.message; }
+        }
+        async function testUpdateNotify() {
+            const keyEl = document.getElementById('scSendKey');
+            const stEl = document.getElementById('scStatus');
+            const btn = document.getElementById('scTestBtn');
+            const key = keyEl ? keyEl.value.trim() : '';
+            if (btn) { btn.disabled = true; btn.textContent = '发送中...'; }
+            try {
+                const res = await fetch(API_PREFIX + '/api/update-notify/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(key ? { sendKey: key } : {}) });
+                const d = await res.json();
+                if (stEl) stEl.textContent = d && d.success ? '测试消息已发出，请到微信查看' : '发送失败: ' + ((d && d.message) || '未知错误');
+                if (d && d.success) showStatus('Server酱 测试消息已发出', 'success');
+            } catch (e) { if (stEl) stEl.textContent = '发送失败: ' + e.message; }
+            finally { if (btn) { btn.disabled = false; btn.textContent = '发测试'; } }
+        }
+
+        // 检查更新
+        async function checkUpdate() {
+""",
+)
+
+patch(
+    "admin.html: 进入「关于我们」页时加载上游版本与版本通知配置",
+    "web/admin.html",
+    "            if (index === 2) {\n"
+    "                loadEpgSources();\n"
+    "                loadUsers();\n"
+    "                loadNotify();\n"
+    "                loadAliases();\n"
+    "                loadNameSuffixes();\n"
+    "                loadGroupRules();\n"
+    "            }\n"
+    "        }\n",
+    "            if (index === 2) {\n"
+    "                loadEpgSources();\n"
+    "                loadUsers();\n"
+    "                loadNotify();\n"
+    "                loadAliases();\n"
+    "                loadNameSuffixes();\n"
+    "                loadGroupRules();\n"
+    "            }\n"
+    "            // fnOS 补丁：进入「关于我们」时刷新上游版本与版本通知状态\n"
+    "            if (index === 3) {\n"
+    "                loadUpdateNotify();\n"
+    "            }\n"
+    "        }\n",
+)
+
+patch(
+    "admin.html: 点「检查更新」时顺带刷新上游版本/版本通知状态",
+    "web/admin.html",
+    "                const response = await fetch(API_PREFIX + '/api/check-update');\n",
+    "                const response = await fetch(API_PREFIX + '/api/check-update');\n"
+    "                // fnOS 补丁：同时刷新上游版本显示与 Server酱 通知状态（后台推送是另一条路，这里只是即时显示）\n"
+    "                try { refreshUpdateNotify(true); } catch (e) {}\n",
+)
+
+
 # 补丁已应用后的标记串（用于幂等检测）
 ALREADY_MARKERS = [
     ("app.js", "function fnosBasePrefix"),
@@ -871,6 +1322,9 @@ ALREADY_MARKERS = [
     ("web/admin.html", "iptv_subscribe_override"),
     ("web/admin.html", "id=\"inlinePlayerSources\""),
     ("web/admin.html", "type: isFlvUrl ? 'flv' : 'mpegts'"),
+    ("app.js", "async function serverChanSend"),
+    ("web/admin.html", "id=\"scSendKey\""),
+    ("web/admin.html", "function loadUpdateNotify"),
 ]
 
 

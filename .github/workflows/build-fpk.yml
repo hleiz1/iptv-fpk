@@ -307,3 +307,46 @@ jobs:
               echo "- 若失败，常见原因是**上游改动导致补丁锚点失效**，需更新 \`scripts/fnos_patch.py\`。"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- 13. Server酱 通知：构建成功 / 失败都推一条 ----------
+      # 在仓库 Settings → Secrets and variables → Actions 添加 SERVERCHAN_SENDKEY
+      # （Server酱 的 SendKey：SCT 开头的 Turbo Key 或 sctp… 的 Server酱³ Key 都支持）。
+      # 没配就跳过，不影响构建结果。
+      - name: Notify ServerChan
+        if: always()
+        env:
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          JOB_STATUS: ${{ job.status }}
+          UPSTREAM_VER: ${{ steps.ver.outputs.version }}
+          SKIPPED: ${{ steps.ver.outputs.skip }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SERVERCHAN_SENDKEY:-}" ]; then
+            echo "::notice::未配置 SERVERCHAN_SENDKEY，跳过 Server酱 通知"
+            exit 0
+          fi
+          if [ "$JOB_STATUS" = "success" ] && [ "$SKIPPED" = "true" ]; then
+            TITLE="【iPTV】${UPSTREAM_VER} 已有包，跳过构建"
+            DESC="这个版本已存在带 .fpk 的 Release，本次无需重建。"
+          elif [ "$JOB_STATUS" = "success" ]; then
+            TITLE="【iPTV】${UPSTREAM_VER} 构建发布成功"
+            DESC="已发布 Release ${UPSTREAM_VER}，应用内「关于我们 → 检查更新 → 一键更新」即可升级。"
+          else
+            TITLE="【iPTV】构建失败（上游 ${UPSTREAM_VER:-未知}）"
+            DESC="GitHub Actions 构建失败，多半是上游改了代码、补丁锚点不匹配，请更新 scripts/fnos_patch.py。"
+          fi
+          DESC="${DESC}"$'\n\n'"日志: ${RUN_URL}"
+          # Server酱：SCT… 走 sctapi.ftqq.com；sctp<uid>t… 走 <uid>.push.ft07.com
+          case "$SERVERCHAN_SENDKEY" in
+            sctp*)
+              SC_UID="$(printf '%s' "$SERVERCHAN_SENDKEY" | sed -E 's/^sctp([0-9]+)t.*/\1/')"
+              SC_URL="https://${SC_UID}.push.ft07.com/send/${SERVERCHAN_SENDKEY}.send"
+              ;;
+            *)
+              SC_URL="https://sctapi.ftqq.com/${SERVERCHAN_SENDKEY}.send"
+              ;;
+          esac
+          HTTP="$(curl -sS -m 20 -o /tmp/serverchan.json -w '%{http_code}' -X POST "$SC_URL" \
+            --data-urlencode "title=${TITLE}" --data-urlencode "desp=${DESC}" || true)"
+          echo "Server酱 HTTP=${HTTP} $(head -c 300 /tmp/serverchan.json 2>/dev/null || true)"

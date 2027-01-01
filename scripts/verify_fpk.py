@@ -37,12 +37,17 @@ PATCH_ANCHORS = {
         "'/api/apply-update'",
         "deployType: isFnosPkg",
         "routePath === '/' || routePath === `/${adminPath}`",
+        "async function serverChanSend",
+        "'/api/update-notify'",
     ],
     "web/admin.html": [
         "p.endsWith('/index.cgi')",
         "async function applyUpdate",
         "一键更新",
         "replace(/\\/+$/, '');\n        }",
+        "function loadUpdateNotify",
+        "id=\"scSendKey\"",
+        "upstreamVersionText",
     ],
     "utils/systemConfigAPI.js": [
         "FNPOS_BASE",
