@@ -337,11 +337,28 @@ jobs:
             DESC="GitHub Actions 构建失败，多半是上游改了代码、补丁锚点不匹配，请更新 scripts/fnos_patch.py。"
           fi
           DESC="${DESC}"$'\n\n'"日志: ${RUN_URL}"
-          # Server酱：SCT… 走 sctapi.ftqq.com；sctp<uid>t… 走 <uid>.push.ft07.com
+          # Server酱 全版本按 SendKey 前缀分流（与官方 serverchan-sdk 一致）：
+          #   scx-<uid>-…  Server酱 Max（POST https://<uid>.max.ft07.com/v1/send，Bearer 鉴权）
+          #   sctp<uid>t…  原 Server酱³（https://<uid>.push.ft07.com/send/<key>.send）
+          #   SCT…         Server酱 Turbo（https://sctapi.ftqq.com/<key>.send）
+          #   其它(SCU…)   旧版 sckey（https://sc.ftqq.com/<key>.send）
+          if [ "${SERVERCHAN_SENDKEY#scx-}" != "$SERVERCHAN_SENDKEY" ]; then
+            SC_UID="$(printf '%s' "$SERVERCHAN_SENDKEY" | sed -E 's/^scx-([0-9]+)-.*/\1/')"
+            SC_URL="https://${SC_UID}.max.ft07.com/v1/send"
+            SC_BODY="$(python3 -c 'import json,sys;print(json.dumps({"title":sys.argv[1],"desp":sys.argv[2]},ensure_ascii=False))' "$TITLE" "$DESC")"
+            HTTP="$(curl -sS -m 20 -o /tmp/serverchan.json -w '%{http_code}' -X POST "$SC_URL" \
+              -H "Authorization: Bearer ${SERVERCHAN_SENDKEY}" -H 'Content-Type: application/json' \
+              --data-binary "$SC_BODY" || true)"
+            echo "Server酱 Max HTTP=${HTTP} $(head -c 300 /tmp/serverchan.json 2>/dev/null || true)"
+            exit 0
+          fi
           case "$SERVERCHAN_SENDKEY" in
             sctp*)
               SC_UID="$(printf '%s' "$SERVERCHAN_SENDKEY" | sed -E 's/^sctp([0-9]+)t.*/\1/')"
               SC_URL="https://${SC_UID}.push.ft07.com/send/${SERVERCHAN_SENDKEY}.send"
+              ;;
+            SCU*|scu*)
+              SC_URL="https://sc.ftqq.com/${SERVERCHAN_SENDKEY}.send"
               ;;
             *)
               SC_URL="https://sctapi.ftqq.com/${SERVERCHAN_SENDKEY}.send"

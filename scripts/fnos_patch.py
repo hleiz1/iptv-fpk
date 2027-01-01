@@ -124,30 +124,62 @@ async function fetchUpstreamLatestVersion() {
   return { ok: false, error: lastErr }
 }
 
-// Server酱：Turbo 的 SendKey（SCT 开头）走 sctapi.ftqq.com；Server酱³ 的 sctp<uid>t… 走各自域名
+// Server酱 全版本按 SendKey 前缀自动分流（与官方 serverchan-sdk v1.2 同一套规则）：
+//   scx-<uid>-<24位base62>   Server酱 Max      POST https://<uid>.max.ft07.com/v1/send（Bearer 鉴权，Key 不进 URL）
+//   sctp<uid>t…              原 Server酱³(SC3) POST https://<uid>.push.ft07.com/send/<key>.send（官方公告 2027 Q1 下线）
+//   SCT…                     Server酱 Turbo    POST https://sctapi.ftqq.com/<key>.send
+//   其它（旧 sckey，SCU…T…）  旧版 Server酱     POST https://sc.ftqq.com/<key>.send（官方已升级为新版，多半要换新 Key）
 async function serverChanSend(sendKey, title, desp) {
   const key = String(sendKey || '').trim()
   if (!key) return { ok: false, message: '还没有填 Server酱 SendKey' }
-  const m = /^sctp(\d+)t/i.exec(key)
-  const url = m
-    ? `https://${m[1]}.push.ft07.com/send/${encodeURIComponent(key)}.send`
-    : `https://sctapi.ftqq.com/${encodeURIComponent(key)}.send`
+  const cleanTitle = (String(title || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 32)) || 'iPTV 通知'
+  const cleanDesp = String(desp || '').slice(0, 30000)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 15000)
+  const formOptions = (url) => ({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+    body: new URLSearchParams({ title: cleanTitle, desp: cleanDesp }).toString(),
+    signal: controller.signal
+  })
   try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-      body: new URLSearchParams({ title: String(title || '').slice(0, 32), desp: String(desp || '').slice(0, 30000) }).toString(),
-      signal: controller.signal
-    })
+    const maxMatch = /^scx-(\d+)-/i.exec(key)
+    const sc3Match = /^sctp(\d+)t/i.exec(key)
+    let version = '旧版 Server酱'
+    let url = `https://sc.ftqq.com/${encodeURIComponent(key)}.send`
+    let options = formOptions(url)
+    if (maxMatch) {
+      version = 'Server酱 Max'
+      url = `https://${maxMatch[1]}.max.ft07.com/v1/send`
+      options = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify({ title: cleanTitle, desp: cleanDesp }),
+        signal: controller.signal
+      }
+    } else if (sc3Match) {
+      version = 'Server酱³'
+      url = `https://${sc3Match[1]}.push.ft07.com/send/${encodeURIComponent(key)}.send`
+      options = formOptions(url)
+    } else if (/^sct/i.test(key)) {
+      version = 'Server酱 Turbo'
+      url = `https://sctapi.ftqq.com/${encodeURIComponent(key)}.send`
+      options = formOptions(url)
+    }
+    const resp = await fetch(url, options)
     const text = await resp.text()
     let data = null
     try { data = JSON.parse(text) } catch (e) { /* 非 JSON 响应 */ }
+    if (maxMatch) {
+      // /v1/send：HTTP 200 且带 pushid / message_id 即受理成功；失败是 {"error":"invalid_key"} 这类
+      if (resp.ok && data && (data.pushid || data.message_id)) return { ok: true, message: `已发送（${version}）` }
+      const errText = data ? (data.error || data.code || data.message) : text.slice(0, 140)
+      return { ok: false, message: `${version} 返回异常（HTTP ${resp.status}）: ${typeof errText === 'string' ? errText : JSON.stringify(errText).slice(0, 140)}` }
+    }
     const code = data ? Number(data.code ?? data.errno) : NaN
-    if (resp.ok && code === 0) return { ok: true, message: '已发送' }
+    if (resp.ok && code === 0) return { ok: true, message: `已发送（${version}）` }
     const detail = data ? (data.message || data.errmsg || JSON.stringify(data).slice(0, 140)) : text.slice(0, 140)
-    return { ok: false, message: `Server酱返回异常（HTTP ${resp.status}）: ${detail}` }
+    return { ok: false, message: `${version} 返回异常（HTTP ${resp.status}）: ${detail}` }
   } catch (e) {
     return { ok: false, message: `请求 Server酱失败: ${e.message}` }
   } finally {
@@ -1173,11 +1205,11 @@ patch(
                             </div>
                             <div class="about-notify-body">
                                 <div class="system-config-hint" style="margin:0 0 10px;">
-                                    填上 <a href="https://sct.ftqq.com/" target="_blank" rel="noopener noreferrer">Server酱</a> 的 SendKey 并勾选开启后，后台每 30 分钟对比一次「上游 iptv 最新版本」和「本仓库最新 fpk」，这两种情况会推一条消息到你的微信（同一版本只推一次）：
+                                    填上 <a href="https://sct.ftqq.com/" target="_blank" rel="noopener noreferrer">Server酱</a> 的 SendKey（Turbo 的 <code>SCT…</code>、Server酱 Max 的 <code>scx-…</code>、原 Server酱³ 的 <code>sctp…</code>、旧版 sckey 都支持，按前缀自动识别）并勾选开启后，后台每 30 分钟对比一次「上游 iptv 最新版本」和「本仓库最新 fpk」，这两种情况会推一条消息到你的微信/App（同一版本只推一次）：
                                     ① 上游发了新版、但我们的包还没跟上（多半是 GitHub Actions 构建失败）；② 新 fpk 已发布、可以一键更新。
                                 </div>
                                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                                    <input id="scSendKey" type="password" autocomplete="off" placeholder="Server酱 SendKey（SCT 或 sctp 开头）" style="flex:1;min-width:230px;padding:7px 10px;border:1px solid var(--ui-line);border-radius:6px;background:var(--ui-surface);color:var(--ui-text);font-size:13px;" />
+                                    <input id="scSendKey" type="password" autocomplete="off" placeholder="Server酱 SendKey（SCT / scx- / sctp 开头）" style="flex:1;min-width:230px;padding:7px 10px;border:1px solid var(--ui-line);border-radius:6px;background:var(--ui-surface);color:var(--ui-text);font-size:13px;" />
                                     <label style="display:inline-flex;gap:6px;align-items:center;font-size:13px;color:var(--ui-text);cursor:pointer;white-space:nowrap;" title="勾选后才会自动推送">
                                         <input type="checkbox" id="scEnabled" onchange="saveUpdateNotify()" /> 有新版本时通知
                                     </label>
@@ -1230,7 +1262,7 @@ patch(
             if (enEl) enEl.checked = !!d.enabled;
             if (keyEl) {
                 keyEl.value = '';
-                keyEl.placeholder = d.hasKey ? `SendKey 已保存（${d.keyHint}），留空不改` : 'Server酱 SendKey（SCT 或 sctp 开头）';
+                keyEl.placeholder = d.hasKey ? `SendKey 已保存（${d.keyHint}），留空不改` : 'Server酱 SendKey（SCT / scx- / sctp 开头）';
             }
             if (stEl) {
                 const parts = [];
