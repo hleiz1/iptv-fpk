@@ -465,8 +465,15 @@ async function applyFnosUpdate(targetVersion) {
   let downloaded = false
   const dlErrors = []
 
-  if (existsSync(dest) && asset.size && statSync(dest).size === Number(asset.size)) {
-    printBlue(`发现已下载完整的安装包，跳过下载: ${asset.name}`)
+  // 复用判据：大小相同 **且** 与上次下载时记录的 asset.id 一致。
+  // 只看大小会被「同版本重建」坑：同名 Release 资产被重新上传后大小可能一样（或镜像给了缓存的旧元数据），
+  // 就会复用上一版 fpk 装回旧代码（2027-01-01 v5.34.0 重建时就踩到了）。asset.id 每次上传都不同。
+  const assetMetaPath = `${dest}.meta.json`
+  let cachedAssetId = ''
+  try { cachedAssetId = String(JSON.parse(readFileSync(assetMetaPath, 'utf8')).assetId || '') } catch (e) { /* 旧缓存没有 meta */ }
+  const cachedSameAsset = !!asset.id && cachedAssetId === String(asset.id)
+  if (existsSync(dest) && asset.size && statSync(dest).size === Number(asset.size) && cachedSameAsset) {
+    printBlue(`发现已下载完整的安装包（同一资产 #${asset.id}），跳过下载: ${asset.name}`)
     downloaded = true
   }
 
@@ -496,6 +503,9 @@ async function applyFnosUpdate(targetVersion) {
           throw new Error(`大小不符(${gotSize} != ${asset.size})`)
         }
         downloaded = true
+        try {
+          writeFileSync(assetMetaPath, JSON.stringify({ assetId: asset.id || '', size: asset.size || 0, updatedAt: asset.updated_at || '', savedAt: new Date().toISOString() }))
+        } catch (e) { printYellow(`写下载元信息失败（不影响更新）: ${e.message}`) }
         printGreen(`下载完成: ${label} (${Math.round(gotSize / 1048576)}MB)`)
       } catch (e) {
         dlErrors.push(`${label}#${attempt}: ${e.message}`)
