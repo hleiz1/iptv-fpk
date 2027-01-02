@@ -122,16 +122,20 @@ def main():
     ver_num = version.lstrip("v")
 
     # ---- 2) 决定是否跳过 ----
+    # existed：本次构建**之前**这个版本是否已发过带 .fpk 的 Release。
+    # force / push 触发时会强制重建（skip=false），但 existed 仍为 true ——
+    # 通知步骤靠它判断「这是同版本重建」：版本号没变就不必再推「发布成功」（用户 2027-01-02 约定）。
     force = str(a.force).strip().lower() == "true"
+    has, note = release_has_fpk(a.gh_repo, version, token)
+    existed = has
+    log(note)
     if force:
         skip = False
         log("force=true，强制重建")
     else:
-        has, note = release_has_fpk(a.gh_repo, version, token)
         skip = has
-        log(note)
 
-    log(f"结论: version={version} skip={str(skip).lower()}")
+    log(f"结论: version={version} skip={str(skip).lower()} existed={str(existed).lower()}")
 
     if a.dry_run:
         return 0
@@ -140,6 +144,7 @@ def main():
     print(f"version={version}")
     print(f"ver_num={ver_num}")
     print(f"skip={str(skip).lower()}")
+    print(f"existed={str(existed).lower()}")
     return 0
 
 

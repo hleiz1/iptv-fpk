@@ -221,27 +221,36 @@ async function checkVersionNotify(push = true) {
     if (up.ok && up.version) conf.lastUpstream = up.version
     if (own.ok && own.version) conf.lastRelease = own.version
 
+    // 推送规则（用户 2027-01-02 约定）：**「关于我们」里版本号不一致才推送，一致就不推**。
+    // 一致 = 上游最新版本 与 当前运行版本 相同、且本仓库没有更新的 fpk
+    // （刚升到 v5.35.0 且上游也是 v5.35.0 时，就不再推任何版本消息）。
+    const upv = up.ok ? up.version : ''
+    const ownv = own.ok ? own.version : ''
+    const sameAsRunning = v => !!v && compareVersions(v, currentVersion) === 0
+    const upstreamDiffers = !!upv && !sameAsRunning(upv)
+    const releaseNewer = !!ownv && compareVersions(ownv, currentVersion) > 0
     const notices = []
-    if (push) {
-      if (own.ok && own.version && compareVersions(own.version, currentVersion) > 0 && compareVersions(own.version, conf.notifiedRelease || '0') > 0) {
+    if (push && (upstreamDiffers || releaseNewer)) {
+      // ① 本仓库有新 fpk、比当前运行的高 → 可一键更新
+      if (ownv && releaseNewer && compareVersions(ownv, conf.notifiedRelease || '0') > 0) {
         notices.push({
           kind: 'release',
-          version: own.version,
-          title: `新版本 v${own.version} 已发布`,
-          text: `当前运行 v${currentVersion}，本仓库已发布 v${own.version}。到后台「关于我们」点「检查更新 → 一键更新」即可升级。\n\nRelease: https://github.com/${releaseRepo}/releases/tag/v${own.version}`
+          version: ownv,
+          title: `新版本 v${ownv} 已发布`,
+          text: `当前运行 v${currentVersion}，本仓库已发布 v${ownv}。到后台「关于我们」点「检查更新 → 一键更新」即可升级。\n\nRelease: https://github.com/${releaseRepo}/releases/tag/v${ownv}`
         })
       }
-      const ourLatest = own.ok && own.version ? own.version : (conf.lastRelease || '')
-      if (up.ok && up.version && compareVersions(up.version, ourLatest || '0') > 0 && compareVersions(up.version, conf.notifiedUpstream || '0') > 0) {
+      // ② 上游版本与当前运行不一致、且比我们最新的 fpk 还新 → 包没跟上（多半 GitHub Actions 构建失败）
+      const ourLatest = ownv || conf.lastRelease || ''
+      if (upv && upstreamDiffers && compareVersions(upv, ourLatest || currentVersion) > 0 && compareVersions(upv, conf.notifiedUpstream || '0') > 0) {
         notices.push({
           kind: 'upstream',
-          version: up.version,
-          title: `上游已发布 v${up.version}，我们的包还没跟上`,
-          text: `上游 ${UPSTREAM_VERSION_REPO} 最新 v${up.version}，而本仓库最新 fpk 是 ${ourLatest ? 'v' + ourLatest : '（未知）'}。多半是 GitHub Actions 构建失败（上游改了代码、补丁锚点不匹配），请到仓库 Actions 看日志。\n\n上游: https://github.com/${UPSTREAM_VERSION_REPO}\n构建: https://github.com/${releaseRepo}/actions`
+          version: upv,
+          title: `上游已发布 v${upv}，我们的包还没跟上`,
+          text: `上游 ${UPSTREAM_VERSION_REPO} 最新 v${upv}，而本仓库最新 fpk 是 ${ourLatest ? 'v' + ourLatest : '（未知）'}。多半是 GitHub Actions 构建失败（上游改了代码、补丁锚点不匹配），请到仓库 Actions 看日志。\n\n上游: https://github.com/${UPSTREAM_VERSION_REPO}\n构建: https://github.com/${releaseRepo}/actions`
         })
       }
     }
-
     let sendResult = null
     if (notices.length && conf.enabled && conf.sendKey) {
       const title = notices.length === 1 ? `【iPTV】${notices[0].title}` : `【iPTV】${notices.length} 条版本通知`
@@ -1159,7 +1168,7 @@ UPDATE_NOTIFY_ROUTES = r"""    // fnOS 补丁：上游版本 + 新版本 Server�
       const vnResult = await checkVersionNotify(true)
       res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })
       res.end(JSON.stringify(vnResult.ok
-        ? { ...updateNotifyStatePayload(readUpdateNotifyConf()), success: true, message: vnResult.message || '' }
+        ? { ...updateNotifyStatePayload(readUpdateNotifyConf()), success: true, notices: vnResult.notices || 0, message: vnResult.message || '' }
         : { success: false, message: vnResult.message || '检查失败' }))
       return
     }

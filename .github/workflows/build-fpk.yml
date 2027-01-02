@@ -319,6 +319,7 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           UPSTREAM_VER: ${{ steps.ver.outputs.version }}
           SKIPPED: ${{ steps.ver.outputs.skip }}
+          EXISTED: ${{ steps.ver.outputs.existed }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -326,9 +327,13 @@ jobs:
             echo "::notice::未配置 SERVERCHAN_SENDKEY，跳过 Server酱 通知"
             exit 0
           fi
-          if [ "$JOB_STATUS" = "success" ] && [ "$SKIPPED" = "true" ]; then
-            TITLE="【iPTV】${UPSTREAM_VER} 已有包，跳过构建"
-            DESC="这个版本已存在带 .fpk 的 Release，本次无需重建。"
+          # 推送规则（用户 2027-01-02）：**版本号不一致才推，版本号一致不推**。
+          #   - 新版本（之前没发过这个版本的包）构建成功 → 推「构建发布成功」；
+          #   - 同版本重建（之前已有该版本的 .fpk，这次 push/force 重建）或跳过 → 不推；
+          #   - 构建失败 → 照推（失败与版本是否重复无关，得让人知道）。
+          if [ "$JOB_STATUS" = "success" ] && { [ "$SKIPPED" = "true" ] || [ "$EXISTED" = "true" ]; }; then
+            echo "版本 ${UPSTREAM_VER} 之前已发布过（版本号一致），不推送成功通知"
+            exit 0
           elif [ "$JOB_STATUS" = "success" ]; then
             TITLE="【iPTV】${UPSTREAM_VER} 构建发布成功"
             DESC="已发布 Release ${UPSTREAM_VER}，应用内「关于我们 → 检查更新 → 一键更新」即可升级。"
